@@ -228,6 +228,48 @@ impl MessageDescriptor {
     }
 }
 
+/// Descriptor for an RPC method inside a Protobuf `service`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodDescriptor {
+    /// Unqualified RPC method name (for example, `"SayHello"`).
+    pub name: String,
+    /// Resolved fully-qualified input message name (for example, `".acme.HelloRequest"`).
+    pub input_type: String,
+    /// Resolved fully-qualified output message name (for example, `".acme.HelloReply"`).
+    pub output_type: String,
+    /// `true` when the client streams requests (`rpc Foo(stream Req) ...`).
+    pub client_streaming: bool,
+    /// `true` when the server streams responses (`... returns (stream Resp)`).
+    pub server_streaming: bool,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+/// Descriptor for a Protobuf `service`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceDescriptor {
+    /// Unqualified service name (for example, `"Greeter"`).
+    pub name: String,
+    /// Fully-qualified name starting with `.` (for example, `".acme.Greeter"`).
+    pub full_name: String,
+    /// Declared RPC methods.
+    pub methods: Vec<MethodDescriptor>,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+impl ServiceDescriptor {
+    /// Finds a method by its Protobuf name.
+    pub fn method_by_name(&self, name: &str) -> Option<&MethodDescriptor> {
+        for m in self.methods.iter() {
+            if m.name.as_str() == name {
+                return Some(m);
+            }
+        }
+        None
+    }
+}
+
 /// Descriptor for a single `.proto` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDescriptor {
@@ -243,6 +285,8 @@ pub struct FileDescriptor {
     pub messages: Vec<MessageDescriptor>,
     /// Top-level enum definitions.
     pub enums: Vec<EnumDescriptor>,
+    /// Top-level RPC service definitions.
+    pub services: Vec<ServiceDescriptor>,
 }
 
 /// A resolved collection of [`FileDescriptor`]s representing a complete schema graph.
@@ -420,6 +464,20 @@ impl FileDescriptorSet {
         Syntax::Proto3
     }
 
+    /// Looks up a service descriptor by fully-qualified name (with or without
+    /// a leading `.`, for example `".acme.Greeter"` or `"acme.Greeter"`).
+    pub fn find_service(&self, full_name: &str) -> Option<&ServiceDescriptor> {
+        let target = ensure_leading_dot(full_name);
+        for f in self.files.iter() {
+            for s in f.services.iter() {
+                if s.full_name == target {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves all `FieldType::Unresolved` references across all files.
     pub fn resolve(&mut self) -> Result<()> {
         // Ensure any referenced built-in WKT descriptors are present in `self.files`.
@@ -462,6 +520,7 @@ impl FileDescriptorSet {
             .entry(".google.protobuf.NullValue".to_string())
             .or_insert(false);
 
+        let mut seen_services: HashSet<String> = HashSet::new();
         for f in self.files.iter_mut() {
             let pkg_prefix = if f.package.is_empty() {
                 String::new()
@@ -470,6 +529,83 @@ impl FileDescriptorSet {
             };
             for m in f.messages.iter_mut() {
                 resolve_message_types(m, pkg_prefix.as_str(), &sym_table)?;
+            }
+            for s in f.services.iter_mut() {
+                if s.name.is_empty() {
+                    return Err(Error::schema(
+                        format!(
+                        "service with empty name in `{}`",
+                        f.name
+                    ),
+                    ));
+                }
+                if !seen_services.insert(s.full_name.clone()) {
+                    return Err(Error::schema(
+                        format!(
+                        "duplicate protobuf service `{}`",
+                        s.full_name
+                    ),
+                    ));
+                }
+                let mut seen_methods: HashSet<String> = HashSet::new();
+                for meth in s.methods.iter_mut() {
+                    if meth.name.is_empty() {
+                        return Err(Error::schema(
+                            format!(
+                            "RPC method with empty name in service `{}`",
+                            s.full_name
+                        ),
+                        ));
+                    }
+                    if !seen_methods.insert(meth.name.clone()) {
+                        return Err(Error::schema(
+                            format!(
+                            "duplicate RPC method `{}` in service `{}`",
+                            meth.name, s.full_name
+                        ),
+                        ));
+                    }
+                    let in_raw = meth.input_type.clone();
+                    match lookup_type(in_raw.as_str(), pkg_prefix.as_str(), &sym_table) {
+                        Some((resolved, true)) => meth.input_type = resolved,
+                        Some((_, false)) => {
+                            return Err(Error::schema(
+                                format!(
+                                "RPC method `{}.{}` input type `{}` is an enum, expected a message",
+                                s.full_name, meth.name, in_raw
+                            ),
+                            ));
+                        }
+                        None => {
+                            return Err(Error::schema(
+                                format!(
+                                "unresolved RPC input type `{}` in method `{}.{}`",
+                                in_raw, s.full_name, meth.name
+                            ),
+                            ));
+                        }
+                    }
+                    let out_raw = meth.output_type.clone();
+                    match lookup_type(out_raw.as_str(), pkg_prefix.as_str(), &sym_table) {
+                        Some((resolved, true)) => meth.output_type = resolved,
+                        Some((_, false)) => {
+                            return Err(Error::schema(
+                                format!(
+                                "RPC method `{}.{}` output type `{}` is an enum, expected a message",
+                                s.full_name, meth.name, out_raw
+                            ),
+                            ));
+                        }
+                        None => {
+                            return Err(Error::schema(
+                                format!(
+                                "unresolved RPC output type `{}` in method `{}.{}`",
+                                out_raw, s.full_name, meth.name
+                            ),
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -488,6 +624,12 @@ impl FileDescriptorSet {
             for m in f.messages.iter() {
                 collect_wkt_refs(m, &mut needed);
             }
+            for s in f.services.iter() {
+                for meth in s.methods.iter() {
+                    push_wkt_ref(meth.input_type.as_str(), &mut needed);
+                    push_wkt_ref(meth.output_type.as_str(), &mut needed);
+                }
+            }
         }
         for name in needed.iter() {
             if present.insert(name.clone()) {
@@ -499,37 +641,41 @@ impl FileDescriptorSet {
     }
 }
 
+fn push_wkt_ref(name: &str, out: &mut Vec<String>) {
+    let trimmed = name.trim_start_matches('.');
+    let wkt_file = match trimmed {
+        "google.protobuf.Timestamp" => Some("google/protobuf/timestamp.proto"),
+        "google.protobuf.Duration" => Some("google/protobuf/duration.proto"),
+        "google.protobuf.Any" => Some("google/protobuf/any.proto"),
+        "google.protobuf.Empty" => Some("google/protobuf/empty.proto"),
+        "google.protobuf.FieldMask" => Some("google/protobuf/field_mask.proto"),
+        "google.protobuf.Struct"
+        | "google.protobuf.Value"
+        | "google.protobuf.ListValue"
+        | "google.protobuf.NullValue" => Some("google/protobuf/struct.proto"),
+        "google.protobuf.DoubleValue"
+        | "google.protobuf.FloatValue"
+        | "google.protobuf.Int64Value"
+        | "google.protobuf.UInt64Value"
+        | "google.protobuf.Int32Value"
+        | "google.protobuf.UInt32Value"
+        | "google.protobuf.BoolValue"
+        | "google.protobuf.StringValue"
+        | "google.protobuf.BytesValue" => Some("google/protobuf/wrappers.proto"),
+        _ => None,
+    };
+    if let Some(wf) = wkt_file {
+        out.push(wf.to_string());
+    }
+}
+
 fn collect_wkt_refs(m: &MessageDescriptor, out: &mut Vec<String>) {
     for f in m.fields.iter() {
         let name = match &f.field_type {
             FieldType::Unresolved(n) | FieldType::Message(n) | FieldType::Enum(n) => n.as_str(),
             _ => continue,
         };
-        let trimmed = name.trim_start_matches('.');
-        let wkt_file = match trimmed {
-            "google.protobuf.Timestamp" => Some("google/protobuf/timestamp.proto"),
-            "google.protobuf.Duration" => Some("google/protobuf/duration.proto"),
-            "google.protobuf.Any" => Some("google/protobuf/any.proto"),
-            "google.protobuf.Empty" => Some("google/protobuf/empty.proto"),
-            "google.protobuf.FieldMask" => Some("google/protobuf/field_mask.proto"),
-            "google.protobuf.Struct"
-            | "google.protobuf.Value"
-            | "google.protobuf.ListValue"
-            | "google.protobuf.NullValue" => Some("google/protobuf/struct.proto"),
-            "google.protobuf.DoubleValue"
-            | "google.protobuf.FloatValue"
-            | "google.protobuf.Int64Value"
-            | "google.protobuf.UInt64Value"
-            | "google.protobuf.Int32Value"
-            | "google.protobuf.UInt32Value"
-            | "google.protobuf.BoolValue"
-            | "google.protobuf.StringValue"
-            | "google.protobuf.BytesValue" => Some("google/protobuf/wrappers.proto"),
-            _ => None,
-        };
-        if let Some(wf) = wkt_file {
-            out.push(wf.to_string());
-        }
+        push_wkt_ref(name, out);
     }
     for sub in m.nested_messages.iter() {
         collect_wkt_refs(sub, out);
@@ -733,6 +879,7 @@ struct Token {
     kind: TokKind,
     line: usize,
     doc: String,
+    space_before: bool,
 }
 
 fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
@@ -742,15 +889,18 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
     let mut line = 1usize;
     let mut tokens: Vec<Token> = Vec::new();
     let mut pending_doc = String::new();
+    let mut saw_space = true;
 
     while i < bytes.len() {
         let b = bytes[i];
         // Whitespace
         if b == b' ' || b == b'\t' || b == b'\r' {
+            saw_space = true;
             i += 1;
             continue;
         }
         if b == b'\n' {
+            saw_space = true;
             line += 1;
             i += 1;
             // Blank line breaks doc comment attachment.
@@ -764,6 +914,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
         }
         // Line comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            saw_space = true;
             i += 2;
             let start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -779,6 +930,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
         }
         // Block comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            saw_space = true;
             i += 2;
             let start = i;
             let mut closed = false;
@@ -812,6 +964,8 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
         }
 
         let doc = std::mem::take(&mut pending_doc);
+        let space_before = saw_space;
+        saw_space = false;
 
         // String literal (single or double quoted)
         if b == b'"' || b == b'\'' {
@@ -938,6 +1092,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                 kind: TokKind::Str(s),
                 line,
                 doc,
+                space_before,
             });
             continue;
         }
@@ -987,6 +1142,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                     kind: TokKind::Int(parsed),
                     line,
                     doc,
+                    space_before,
                 });
                 continue;
             }
@@ -1016,6 +1172,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                     kind: TokKind::Float(raw.to_string()),
                     line,
                     doc,
+                    space_before,
                 });
             } else {
                 let neg = raw.starts_with('-');
@@ -1039,6 +1196,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                     kind: TokKind::Int(parsed),
                     line,
                     doc,
+                    space_before,
                 });
             }
             continue;
@@ -1059,6 +1217,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                 kind: TokKind::Ident(src[start..i].to_string()),
                 line,
                 doc,
+                space_before,
             });
             continue;
         }
@@ -1070,6 +1229,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
             kind: TokKind::Sym(ch),
             line,
             doc,
+            space_before,
         });
     }
 
@@ -1077,6 +1237,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
         kind: TokKind::Eof,
         line,
         doc: String::new(),
+        space_before: true,
     });
     Ok(tokens)
 }
@@ -1763,6 +1924,95 @@ impl ProtoParser {
         self.expect_sym(';')?;
         Ok(())
     }
+
+    fn parse_service(&mut self, prefix: &str, doc: String) -> Result<ServiceDescriptor> {
+        let name = self.expect_ident()?;
+        let full_name = if prefix.is_empty() {
+            format!(".{}", name)
+        } else {
+            format!("{}.{}", prefix, name)
+        };
+        self.expect_sym('{')?;
+        let mut methods = Vec::new();
+        while !self.eat_sym('}') {
+            if self.eat_sym(';') {
+                continue;
+            }
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err("unexpected EOF inside service".to_string()));
+            }
+            let mdoc = self.peek().doc.clone();
+            match self.peek_ident() {
+                Some("option") => {
+                    self.bump();
+                    self.skip_option_statement()?;
+                }
+                Some("rpc") => {
+                    self.bump();
+                    let mname = self.expect_ident()?;
+                    self.expect_sym('(')?;
+                    let client_streaming = self.eat_stream_modifier();
+                    let input_type = self.parse_qualified_name()?;
+                    self.expect_sym(')')?;
+                    let ret_kw = self.expect_ident()?;
+                    if ret_kw.as_str() != "returns" {
+                        return Err(self.err(
+                            format!(
+                            "expected `returns` in rpc `{}`, got `{}`",
+                            mname, ret_kw
+                        ),
+                        ));
+                    }
+                    self.expect_sym('(')?;
+                    let server_streaming = self.eat_stream_modifier();
+                    let output_type = self.parse_qualified_name()?;
+                    self.expect_sym(')')?;
+                    if self.peek().kind == TokKind::Sym('{') {
+                        self.skip_braced_block()?;
+                    } else {
+                        self.expect_sym(';')?;
+                    }
+                    methods.push(MethodDescriptor {
+                        name: mname,
+                        input_type,
+                        output_type,
+                        client_streaming,
+                        server_streaming,
+                        doc: mdoc,
+                    });
+                }
+                other => {
+                    return Err(self.err(
+                        format!(
+                        "unexpected token `{:?}` inside service `{}`",
+                        other, name
+                    ),
+                    ));
+                }
+            }
+        }
+        Ok(ServiceDescriptor {
+            name,
+            full_name,
+            methods,
+            doc,
+        })
+    }
+
+    fn eat_stream_modifier(&mut self) -> bool {
+        if self.peek_ident() != Some("stream") {
+            return false;
+        }
+        let next = self.peek_at(1);
+        let is_modifier = matches!(next.kind, TokKind::Ident(_))
+            || (next.kind == TokKind::Sym('.') && next.space_before);
+        if is_modifier {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
@@ -1777,6 +2027,7 @@ fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
     let mut dependencies = Vec::new();
     let mut messages = Vec::new();
     let mut enums = Vec::new();
+    let mut services = Vec::new();
 
     while p.peek().kind != TokKind::Eof {
         if p.eat_sym(';') {
@@ -1847,8 +2098,12 @@ fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
             }
             Some("service") => {
                 p.bump();
-                let _ = p.expect_ident()?;
-                p.skip_braced_block()?;
+                let prefix = if package.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{}", package)
+                };
+                services.push(p.parse_service(prefix.as_str(), doc)?);
             }
             Some("extend") => {
                 p.bump();
@@ -1868,6 +2123,7 @@ fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
         dependencies,
         messages,
         enums,
+        services,
     })
 }
 
@@ -1888,16 +2144,37 @@ fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<Fi
     let mut dependencies = Vec::new();
     let mut raw_messages: Vec<Vec<u8>> = Vec::new();
     let mut raw_enums: Vec<Vec<u8>> = Vec::new();
+    let mut raw_services: Vec<Vec<u8>> = Vec::new();
 
     while !buf.is_empty() {
         let (tag, wt) = decode_key(&mut buf)?;
         match tag {
-            1 => name = decode_str(&mut buf)?,
-            2 => package = decode_str(&mut buf)?,
-            3 => dependencies.push(decode_str(&mut buf)?),
-            4 => raw_messages.push(decode_len_delimited(&mut buf)?.to_vec()),
-            5 => raw_enums.push(decode_len_delimited(&mut buf)?.to_vec()),
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
+            2 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                package = decode_str(&mut buf)?;
+            }
+            3 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                dependencies.push(decode_str(&mut buf)?);
+            }
+            4 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                raw_messages.push(decode_len_delimited(&mut buf)?.to_vec());
+            }
+            5 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                raw_enums.push(decode_len_delimited(&mut buf)?.to_vec());
+            }
+            6 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                raw_services.push(decode_len_delimited(&mut buf)?.to_vec());
+            }
             12 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
                 let s = decode_str(&mut buf)?;
                 if s == "proto3" {
                     syntax = Syntax::Proto3;
@@ -1928,6 +2205,14 @@ fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<Fi
             ctx,
         )?);
     }
+    let mut services = Vec::new();
+    for sbytes in raw_services.iter() {
+        services.push(decode_service_descriptor_proto(
+            sbytes.as_slice(),
+            prefix.as_str(),
+            ctx,
+        )?);
+    }
 
     Ok(FileDescriptor {
         name,
@@ -1936,6 +2221,96 @@ fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<Fi
         dependencies,
         messages,
         enums,
+        services,
+    })
+}
+
+fn decode_service_descriptor_proto(
+    mut buf: &[u8],
+    prefix: &str,
+    ctx: DecodeContext,
+) -> Result<ServiceDescriptor> {
+    let inner_ctx = ctx.enter()?;
+    let mut name = String::new();
+    let mut methods = Vec::new();
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
+            2 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                let mb = decode_len_delimited(&mut buf)?;
+                methods.push(decode_method_descriptor_proto(mb, inner_ctx)?);
+            }
+            _ => skip_field(wt, tag, &mut buf, inner_ctx)?,
+        }
+    }
+    if name.is_empty() {
+        return Err(Error::schema(
+            "ServiceDescriptorProto is missing required field `name`".to_string(),
+        ));
+    }
+    let full_name = if prefix.is_empty() {
+        format!(".{}", name)
+    } else {
+        format!("{}.{}", prefix, name)
+    };
+    Ok(ServiceDescriptor {
+        name,
+        full_name,
+        methods,
+        doc: String::new(),
+    })
+}
+
+fn decode_method_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<MethodDescriptor> {
+    let inner_ctx = ctx.enter()?;
+    let mut name = String::new();
+    let mut input_type = String::new();
+    let mut output_type = String::new();
+    let mut client_streaming = false;
+    let mut server_streaming = false;
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
+            2 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                input_type = decode_str(&mut buf)?;
+            }
+            3 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                output_type = decode_str(&mut buf)?;
+            }
+            5 => {
+                expect_wt(WireType::Varint, wt)?;
+                client_streaming = decode_varint(&mut buf)? != 0;
+            }
+            6 => {
+                expect_wt(WireType::Varint, wt)?;
+                server_streaming = decode_varint(&mut buf)? != 0;
+            }
+            _ => skip_field(wt, tag, &mut buf, inner_ctx)?,
+        }
+    }
+    if name.is_empty() {
+        return Err(Error::schema(
+            "MethodDescriptorProto is missing required field `name`".to_string(),
+        ));
+    }
+    Ok(MethodDescriptor {
+        name,
+        input_type,
+        output_type,
+        client_streaming,
+        server_streaming,
+        doc: String::new(),
     })
 }
 
@@ -2054,6 +2429,11 @@ fn decode_descriptor_proto(
         final_fields.push(fd);
     }
 
+    if name.is_empty() {
+        return Err(Error::schema(
+            "ServiceDescriptorProto is missing required field `name`".to_string(),
+        ));
+    }
     let full_name = if prefix.is_empty() {
         format!(".{}", name)
     } else {
@@ -2236,6 +2616,11 @@ fn decode_enum_descriptor_proto(
             }
             _ => skip_field(wt, tag, &mut buf, ctx)?,
         }
+    }
+    if name.is_empty() {
+        return Err(Error::schema(
+            "ServiceDescriptorProto is missing required field `name`".to_string(),
+        ));
     }
     let full_name = if prefix.is_empty() {
         format!(".{}", name)

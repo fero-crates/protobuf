@@ -28,6 +28,7 @@ use std::{
     option::Option::{self, None, Some},
     path::Path,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 
@@ -36,17 +37,100 @@ use crate::{
     error::{Error, Result},
     schema::{
         EnumDescriptor, FieldDescriptor, FieldLabel, FieldType, FileDescriptor, FileDescriptorSet,
-        MessageDescriptor, Syntax, pascal_to_snake, snake_to_pascal,
+        MessageDescriptor, ServiceDescriptor, Syntax, pascal_to_snake, snake_to_pascal,
     },
 };
 
+/// Context passed to a [`ServiceGenerator`] when generating RPC server and
+/// client stubs alongside Protobuf messages and enums.
+pub struct ServiceContext<'a> {
+    set: &'a FileDescriptorSet,
+    file: &'a FileDescriptor,
+    current_mod: &'a str,
+    type_owners: &'a HashMap<String, (String, String)>,
+}
+
+impl<'a> ServiceContext<'a> {
+    /// Returns the complete resolved [`FileDescriptorSet`].
+    pub fn descriptor_set(&self) -> &'a FileDescriptorSet {
+        self.set
+    }
+
+    /// Returns the [`FileDescriptor`] currently being emitted.
+    pub fn file(&self) -> &'a FileDescriptor {
+        self.file
+    }
+
+    /// Returns the Protobuf package name of the current file (`""` if none).
+    pub fn package(&self) -> &'a str {
+        self.file.package.as_str()
+    }
+
+    /// Returns the generated Fero module stem (output filename without `.fr`).
+    pub fn current_module(&self) -> &'a str {
+        self.current_mod
+    }
+
+    /// Resolves a fully-qualified Protobuf type name (such as
+    /// `".acme.HelloRequest"` or `".google.protobuf.Empty"`) into a Fero type
+    /// path valid at module nesting depth `depth` inside the generated file
+    /// (`0` = file top level, `1` = inside a child `pub mod`).
+    pub fn fero_type_path(&self, full_name: &str, depth: usize) -> String {
+        resolve_fero_type_path_parts(self.current_mod, self.type_owners, full_name, depth)
+    }
+
+    /// Converts an arbitrary name into a safe, non-keyword Fero identifier.
+    pub fn sanitize_ident(&self, name: &str) -> String {
+        sanitize_ident(name)
+    }
+
+    /// Converts a `PascalCase` name to `snake_case`.
+    pub fn pascal_to_snake(&self, name: &str) -> String {
+        pascal_to_snake(name)
+    }
+
+    /// Converts a `snake_case` name to `PascalCase`.
+    pub fn snake_to_pascal(&self, name: &str) -> String {
+        snake_to_pascal(name)
+    }
+
+    /// Formats a `.proto` doc comment into Fero `///` doc lines at indentation
+    /// level `depth`, sanitizing triple-backtick code fences.
+    pub fn emit_doc(&self, out: &mut String, doc: &str, fallback: &str, depth: usize) {
+        emit_doc(out, doc, fallback, depth);
+    }
+}
+
+/// Extension hook for generating RPC stubs (such as gRPC services and clients)
+/// into the same `.fr` modules produced by [`Config`].
+pub trait ServiceGenerator {
+    /// Appends generated Fero code for `service` into `out`.
+    fn generate(&self, service: &ServiceDescriptor, ctx: &ServiceContext, out: &mut String);
+
+    /// Optional hook called once at the end of each generated `.fr` output file.
+    fn finalize_file(&self, _ctx: &ServiceContext, _out: &mut String) {}
+}
+
 /// Configuration builder for `.proto` to `.fr` code generation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     include_dirs: Vec<String>,
     out_dir: Option<String>,
     emit_rerun: Option<bool>,
     derive_serde: bool,
+    service_generator: Option<Arc<Box<dyn ServiceGenerator + Send + Sync>>>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("include_dirs", &self.include_dirs)
+            .field("out_dir", &self.out_dir)
+            .field("emit_rerun", &self.emit_rerun)
+            .field("derive_serde", &self.derive_serde)
+            .field("has_service_generator", &self.service_generator.is_some())
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -63,6 +147,7 @@ impl Config {
             out_dir: None,
             emit_rerun: None,
             derive_serde: false,
+            service_generator: None,
         }
     }
 
@@ -100,6 +185,17 @@ impl Config {
     /// structs and enums.
     pub fn derive_serde(&mut self, enable: bool) -> &mut Config {
         self.derive_serde = enable;
+        self
+    }
+
+    /// Registers a [`ServiceGenerator`] hook (for example, `grpc::codegen`) to
+    /// emit RPC server and client stubs alongside generated messages and enums.
+    pub fn service_generator<G: ServiceGenerator + Send + Sync + 'static>(
+        &mut self,
+        generator: G,
+    ) -> &mut Config {
+        let boxed: Box<dyn ServiceGenerator + Send + Sync> = Box::new(generator);
+        self.service_generator = Some(Arc::new(boxed));
         self
     }
 
@@ -175,6 +271,28 @@ impl Config {
                 }
                 for m in f.messages.iter() {
                     emit_message(&mut ctx, m, 0, &mut out)?;
+                }
+                if let Some(svc_gen) = &self.service_generator {
+                    let svc_ctx = ServiceContext {
+                        set,
+                        file: f,
+                        current_mod,
+                        type_owners: &type_owners,
+                    };
+                    for svc in f.services.iter() {
+                        svc_gen.generate(svc, &svc_ctx, &mut out);
+                    }
+                }
+            }
+            if let Some(svc_gen) = &self.service_generator {
+                if let Some(&last_file) = files.last() {
+                    let svc_ctx = ServiceContext {
+                        set,
+                        file: last_file,
+                        current_mod,
+                        type_owners: &type_owners,
+                    };
+                    svc_gen.finalize_file(&svc_ctx, &mut out);
                 }
             }
             result.insert(filename.clone(), out);
@@ -539,13 +657,30 @@ fn wkt_fero_path(full_name: &str) -> Option<&'static str> {
 }
 
 fn resolve_fero_type_path(ctx: &EmitCtx, full_name: &str, depth: usize) -> String {
-    if let Some(wkt) = wkt_fero_path(full_name) {
+    resolve_fero_type_path_parts(ctx.current_mod, ctx.type_owners, full_name, depth)
+}
+
+fn resolve_fero_type_path_parts(
+    current_mod: &str,
+    type_owners: &HashMap<String, (String, String)>,
+    full_name: &str,
+    depth: usize,
+) -> String {
+    let norm = if full_name.starts_with('.') {
+        full_name.to_string()
+    } else {
+        format!(".{}", full_name)
+    };
+    if norm.as_str() == ".google.protobuf.NullValue" {
+        return "i32".to_string();
+    }
+    if let Some(wkt) = wkt_fero_path(norm.as_str()) {
         return wkt.to_string();
     }
-    let trimmed = full_name.trim_start_matches('.');
-    let (owner_mod, owner_pkg) = match ctx.type_owners.get(full_name) {
+    let trimmed = norm.trim_start_matches('.');
+    let (owner_mod, owner_pkg) = match type_owners.get(norm.as_str()) {
         Some((m, p)) => (m.as_str(), p.as_str()),
-        None => (ctx.current_mod, ""),
+        None => (current_mod, ""),
     };
     let rel = if !owner_pkg.is_empty() {
         let pkg_dot = format!("{}.", owner_pkg);
@@ -564,7 +699,7 @@ fn resolve_fero_type_path(ctx: &EmitCtx, full_name: &str, depth: usize) -> Strin
     }
 
     let mut prefix = String::new();
-    if owner_mod == ctx.current_mod {
+    if owner_mod == current_mod {
         for _ in 0..depth {
             prefix.push_str("super::");
         }

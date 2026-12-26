@@ -1,0 +1,6 @@
+fn main() {
+    protobuf::codegen::Config::new()
+        .include_dir("proto")
+        .compile(&["user.proto"])
+        .unwrap();
+}

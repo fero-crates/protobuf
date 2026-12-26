@@ -1,0 +1,24 @@
+// End-to-end `.proto` + `build.fr` Protobuf codegen example.
+//
+// Run with: `fero run --example codegen_build`
+
+#[path = "$OUT_DIR/acme_v1.fr"]
+mod acme_v1;
+
+use acme_v1::{Role, User};
+use protobuf::{Message, wkt::Timestamp};
+
+fn main() {
+    let user = User {
+        id: 42,
+        name: "Lin".to_string(),
+        role: Role::Admin,
+        tags: vec!["core".to_string(), "fero".to_string()],
+        created_at: Some(Timestamp::new(1_735_689_600, 0).unwrap()),
+    };
+
+    let bytes = user.encode_to_vec();
+    let decoded = User::decode(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, user);
+    println!("Encoded & decoded User ({} bytes): {:?}", bytes.len(), decoded);
+}

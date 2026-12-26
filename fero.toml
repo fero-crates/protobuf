@@ -1,6 +1,6 @@
 [package]
 name = "protobuf"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Fero Protocol Buffers: wire codec, derive macros, Well-Known Types, .proto parser, DynamicMessage, codegen, and ProtoJSON"
 license = "MIT"
 repository = "https://github.com/fero-crates/protobuf"
@@ -16,6 +16,9 @@ chrono = { version = "0.2.0", optional = true }
 
 [bin-dependencies]
 cli = "0.2.0"
+
+[example.codegen_build.build-dependencies]
+protobuf = { path = "." }
 
 [features]
 default = ["schema", "codegen"]

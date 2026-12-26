@@ -1142,3 +1142,153 @@ fn proto_json_wkt_and_strict_validation() {
         .is_err()
     );
 }
+
+#[cfg(feature = "codegen")]
+#[test]
+fn service_descriptor_and_service_generator_hook() {
+    use protobuf::{
+        codegen::{Config, ServiceContext, ServiceGenerator},
+        schema::{FileDescriptorSet, ServiceDescriptor},
+    };
+
+    struct DummySvcGen;
+
+    impl ServiceGenerator for DummySvcGen {
+        fn generate(&self, service: &ServiceDescriptor, ctx: &ServiceContext, out: &mut String) {
+            out.push_str(format!("// SVC {}\n", service.full_name).as_str());
+            for m in service.methods.iter() {
+                let in_ty = ctx.fero_type_path(m.input_type.as_str(), 1);
+                let out_ty = ctx.fero_type_path(m.output_type.as_str(), 1);
+                out.push_str(
+                    format!(
+                        "// RPC {}({},{}) -> ({},{})\n",
+                        m.name, m.client_streaming, in_ty, m.server_streaming, out_ty
+                    )
+                        .as_str(),
+                );
+            }
+        }
+    }
+
+    let proto_src = r#"
+        syntax = "proto3";
+        package greeter.v1;
+        import "google/protobuf/empty.proto";
+
+        message HelloReq { string name = 1; }
+        message HelloResp { string msg = 1; }
+
+        // Greeting RPC service.
+        service Greeter {
+            rpc SayHello(HelloReq) returns (HelloResp);
+            rpc Watch(google.protobuf.Empty) returns (stream HelloResp) {
+                option deprecated = false;
+            }
+            rpc Upload(stream HelloReq) returns (HelloResp);
+            rpc Chat(stream HelloReq) returns (stream HelloResp);
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_proto("greeter.proto", proto_src).unwrap();
+    let svc = set.find_service(".greeter.v1.Greeter").unwrap();
+    assert_eq!(svc.methods.len(), 4);
+    assert_eq!(svc.methods[0].input_type, ".greeter.v1.HelloReq");
+    assert_eq!(svc.methods[0].output_type, ".greeter.v1.HelloResp");
+    assert!(!svc.methods[0].client_streaming && !svc.methods[0].server_streaming);
+    assert!(!svc.methods[1].client_streaming && svc.methods[1].server_streaming);
+    assert!(svc.methods[2].client_streaming && !svc.methods[2].server_streaming);
+    assert!(svc.methods[3].client_streaming && svc.methods[3].server_streaming);
+
+    let mut cfg = Config::new();
+    cfg.service_generator(DummySvcGen);
+    let generated = cfg.generate_to_string(&set).unwrap();
+    let code = generated.get("greeter_v1.fr").unwrap();
+    assert!(code.contains("// SVC .greeter.v1.Greeter"));
+    assert!(code.contains("// RPC SayHello(false,super::HelloReq) -> (false,super::HelloResp)"));
+    assert!(code.contains("// RPC Watch(false,::protobuf::wkt::Empty) -> (true,super::HelloResp)"));
+    assert!(code.contains("// RPC Chat(true,super::HelloReq) -> (true,super::HelloResp)"));
+
+    // Stream keyword disambiguation: message named `stream`, package named `stream`
+    let stream_pkg = r#"
+        syntax = "proto3";
+        package stream.v1;
+        message Req { string x = 1; }
+        message Resp { string y = 1; }
+    "#;
+    let stream_msg = r#"
+        syntax = "proto3";
+        package test;
+        import "stream_pkg.proto";
+        message stream { string v = 1; }
+        service S {
+            rpc MsgNamedStream(stream) returns (stream);
+            rpc StreamOfStream(stream stream) returns (stream .stream.v1.Resp);
+            rpc PkgNamedStream(stream.v1.Req) returns (stream.v1.Resp);
+        }
+    "#;
+    let sset = FileDescriptorSet::parse_protos(&[
+        ("stream_pkg.proto", stream_pkg),
+        ("stream_msg.proto", stream_msg),
+    ])
+    .unwrap();
+    let sdesc = sset.find_service(".test.S").unwrap();
+    assert!(!sdesc.methods[0].client_streaming && !sdesc.methods[0].server_streaming);
+    assert_eq!(sdesc.methods[0].input_type, ".test.stream");
+    assert!(sdesc.methods[1].client_streaming && sdesc.methods[1].server_streaming);
+    assert_eq!(sdesc.methods[1].input_type, ".test.stream");
+    assert_eq!(sdesc.methods[1].output_type, ".stream.v1.Resp");
+    assert!(!sdesc.methods[2].client_streaming && !sdesc.methods[2].server_streaming);
+    assert_eq!(sdesc.methods[2].input_type, ".stream.v1.Req");
+    assert_eq!(sdesc.methods[2].output_type, ".stream.v1.Resp");
+
+    // Duplicate method name & duplicate service rejected
+    assert!(
+        FileDescriptorSet::parse_proto(
+            "dup_m.proto",
+            "syntax = \"proto3\"; message M {} service S { rpc A(M) returns (M); rpc A(M) returns (M); }"
+        )
+        .is_err()
+    );
+    assert!(
+        FileDescriptorSet::parse_protos(&[
+            ("a.proto", "syntax = \"proto3\"; package p; message M {} service S {}"),
+            ("b.proto", "syntax = \"proto3\"; package p; service S {}"),
+        ])
+        .is_err()
+    );
+
+    // Binary FileDescriptorSet service decoding
+    use protobuf::wire::{WireType, encode_key, encode_varint};
+    fn ld(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_key(tag, WireType::LengthDelimited, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    fn vf(tag: u32, val: u64, out: &mut Vec<u8>) {
+        encode_key(tag, WireType::Varint, out);
+        encode_varint(val, out);
+    }
+    let mut msg_b = Vec::new();
+    ld(1, b"Ping", &mut msg_b);
+    let mut meth_b = Vec::new();
+    ld(1, b"Bidi", &mut meth_b);
+    ld(2, b".binpkg.Ping", &mut meth_b);
+    ld(3, b".binpkg.Ping", &mut meth_b);
+    vf(5, 1, &mut meth_b);
+    vf(6, 1, &mut meth_b);
+    let mut svc_b = Vec::new();
+    ld(1, b"Pinger", &mut svc_b);
+    ld(2, meth_b.as_slice(), &mut svc_b);
+    let mut file_b = Vec::new();
+    ld(1, b"bin.proto", &mut file_b);
+    ld(2, b"binpkg", &mut file_b);
+    ld(4, msg_b.as_slice(), &mut file_b);
+    ld(6, svc_b.as_slice(), &mut file_b);
+    ld(12, b"proto3", &mut file_b);
+    let mut fds_b = Vec::new();
+    ld(1, file_b.as_slice(), &mut fds_b);
+    let bin_set = FileDescriptorSet::from_descriptor_set_bytes(fds_b.as_slice()).unwrap();
+    let bsvc = bin_set.find_service(".binpkg.Pinger").unwrap();
+    assert_eq!(bsvc.methods.len(), 1);
+    assert!(bsvc.methods[0].client_streaming && bsvc.methods[0].server_streaming);
+}

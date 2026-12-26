@@ -1,0 +1,608 @@
+//! Schema-driven runtime reflection: [`DynamicMessage`], [`DynamicValue`], and
+//! [`MapKey`].
+//!
+//! Enables encoding, decoding, inspecting, and (with the `json` feature)
+//! ProtoJSON transcoding of arbitrary Protobuf payloads using a
+//! [`FileDescriptorSet`] without pre-compiled Fero message types.
+
+use std::{
+    collections::BTreeMap,
+    option::Option::{self, None, Some},
+    str,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use crate::{
+    error::{Error, Result},
+    schema::{
+        FieldDescriptor, FieldLabel, FieldType, FileDescriptorSet, MessageDescriptor, Syntax,
+    },
+    wire::{
+        DecodeContext, UnknownFields, WireType, decode_f32, decode_f64, decode_fixed32,
+        decode_fixed64, decode_key, decode_len_delimited, decode_varint, encode_f32, encode_f64,
+        encode_fixed32, encode_fixed64, encode_key, encode_varint, zigzag_decode_i32,
+        zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
+    },
+};
+
+/// A valid Protocol Buffers `map<K, V>` key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapKey {
+    /// `bool` key.
+    Bool(bool),
+    /// `int32` / `sint32` / `sfixed32` key.
+    I32(i32),
+    /// `int64` / `sint64` / `sfixed64` key.
+    I64(i64),
+    /// `uint32` / `fixed32` key.
+    U32(u32),
+    /// `uint64` / `fixed64` key.
+    U64(u64),
+    /// `string` key.
+    String(String),
+}
+
+/// A dynamically typed field value inside a [`DynamicMessage`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DynamicValue {
+    /// `bool`
+    Bool(bool),
+    /// `int32` / `sint32` / `sfixed32`
+    I32(i32),
+    /// `int64` / `sint64` / `sfixed64`
+    I64(i64),
+    /// `uint32` / `fixed32`
+    U32(u32),
+    /// `uint64` / `fixed64`
+    U64(u64),
+    /// `float`
+    F32(f32),
+    /// `double`
+    F64(f64),
+    /// `string`
+    String(String),
+    /// `bytes`
+    Bytes(Vec<u8>),
+    /// `enum` numeric wire value
+    Enum(i32),
+    /// Embedded message
+    Message(DynamicMessage),
+    /// Repeated field elements
+    List(Vec<DynamicValue>),
+    /// Map field entries
+    Map(BTreeMap<MapKey, DynamicValue>),
+}
+
+/// A runtime-typed Protobuf message backed by a [`MessageDescriptor`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DynamicMessage {
+    /// Decoded or populated fields keyed by wire tag number.
+    pub fields: BTreeMap<u32, DynamicValue>,
+    /// Preserved unrecognized wire fields.
+    pub unknown_fields: UnknownFields,
+}
+
+impl DynamicMessage {
+    /// Creates an empty `DynamicMessage`.
+    pub fn new() -> DynamicMessage {
+        DynamicMessage::default()
+    }
+
+    /// Sets a field value by wire tag number.
+    pub fn set_by_tag(&mut self, tag: u32, value: DynamicValue) {
+        self.fields.insert(tag, value);
+    }
+
+    /// Gets a field value by wire tag number.
+    pub fn get_by_tag(&self, tag: u32) -> Option<&DynamicValue> {
+        self.fields.get(&tag)
+    }
+
+    /// Gets a field value by Protobuf field name (or JSON camelCase name).
+    pub fn get_field(&self, desc: &MessageDescriptor, name: &str) -> Option<&DynamicValue> {
+        let f = desc.field_by_name(name)?;
+        self.fields.get(&f.number)
+    }
+
+    /// Sets a field value by Protobuf field name.
+    ///
+    /// If the field belongs to a `oneof`, any previously set field in the same
+    /// `oneof` is automatically cleared.
+    pub fn set_field(
+        &mut self,
+        desc: &MessageDescriptor,
+        name: &str,
+        value: DynamicValue,
+    ) -> Result<()> {
+        let Some(f) = desc.field_by_name(name) else {
+            return Err(Error::schema(
+                format!(
+                "message `{}` has no field `{}`",
+                desc.full_name, name
+            ),
+            ));
+        };
+        if let Some(oi) = f.oneof_index {
+            for other in desc.fields.iter() {
+                if other.oneof_index == Some(oi) && other.number != f.number {
+                    self.fields.remove(&other.number);
+                }
+            }
+        }
+        self.fields.insert(f.number, value);
+        Ok(())
+    }
+
+    /// Decodes wire bytes into a `DynamicMessage` according to `message_name`
+    /// in `set`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use protobuf::{
+    ///     dynamic::{DynamicMessage, DynamicValue},
+    ///     schema::FileDescriptorSet,
+    /// };
+    ///
+    /// let set = FileDescriptorSet::parse_proto(
+    ///     "ping.proto",
+    ///     r#"syntax = "proto3"; package p; message Ping { int32 seq = 1; }"#,
+    /// )
+    /// .unwrap();
+    /// let msg = DynamicMessage::decode(&set, ".p.Ping", &[0x08, 0x07]).unwrap();
+    /// let expected = DynamicValue::I32(7);
+    /// assert_eq!(msg.get_by_tag(1), Some(&expected));
+    /// ```
+    pub fn decode(
+        set: &FileDescriptorSet,
+        message_name: &str,
+        buf: &[u8],
+    ) -> Result<DynamicMessage> {
+        let Some(desc) = set.find_message(message_name) else {
+            return Err(Error::schema(
+                format!(
+                "message `{}` not found in descriptor set",
+                message_name
+            ),
+            ));
+        };
+        let mut msg = DynamicMessage::new();
+        msg.merge_with_ctx(set, desc, buf, DecodeContext::new())?;
+        Ok(msg)
+    }
+
+    /// Encodes this `DynamicMessage` to wire bytes according to `message_name`
+    /// in `set`.
+    pub fn encode(&self, set: &FileDescriptorSet, message_name: &str) -> Result<Vec<u8>> {
+        let Some(desc) = set.find_message(message_name) else {
+            return Err(Error::schema(
+                format!(
+                "message `{}` not found in descriptor set",
+                message_name
+            ),
+            ));
+        };
+        let syntax = set.syntax_for_message(desc.full_name.as_str());
+        let mut out = Vec::new();
+        self.encode_into(set, desc, syntax, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn merge_with_ctx(
+        &mut self,
+        set: &FileDescriptorSet,
+        desc: &MessageDescriptor,
+        mut buf: &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        while !buf.is_empty() {
+            let (tag, wt) = decode_key(&mut buf)?;
+            let Some(field) = desc.field_by_number(tag) else {
+                self.unknown_fields.merge_field(tag, wt, &mut buf, ctx)?;
+                continue;
+            };
+
+            // If this field belongs to a oneof, clear any other active variant in that oneof.
+            if let Some(oi) = field.oneof_index {
+                for other in desc.fields.iter() {
+                    if other.oneof_index == Some(oi) && other.number != tag {
+                        self.fields.remove(&other.number);
+                    }
+                }
+            }
+
+            // Map field?
+            if let Some(entry_desc) = map_entry_descriptor(set, field) {
+                if wt != WireType::LengthDelimited {
+                    return Err(Error::wire_mismatch("length-delimited", wt.as_u32()));
+                }
+                let inner_ctx = ctx.enter()?;
+                let slice = decode_len_delimited(&mut buf)?;
+                let mut entry_msg = DynamicMessage::new();
+                entry_msg.merge_with_ctx(set, entry_desc, slice, inner_ctx)?;
+                let Some(kf) = entry_desc.field_by_number(1) else {
+                    return Err(Error::schema(
+                        format!("map entry `{}` missing key field 1", entry_desc.full_name),
+                    ));
+                };
+                let Some(vf) = entry_desc.field_by_number(2) else {
+                    return Err(Error::schema(
+                        format!("map entry `{}` missing value field 2", entry_desc.full_name),
+                    ));
+                };
+                let k_val = match entry_msg.fields.remove(&1) {
+                    Some(v) => v,
+                    None => default_value_for(&kf.field_type),
+                };
+                let v_val = match entry_msg.fields.remove(&2) {
+                    Some(v) => v,
+                    None => default_value_for(&vf.field_type),
+                };
+                let mk = dynamic_to_map_key(k_val)?;
+                let needs_init = match self.fields.get(&tag) {
+                    Some(DynamicValue::Map(_)) => false,
+                    _ => true,
+                };
+                if needs_init {
+                    self.fields.insert(tag, DynamicValue::Map(BTreeMap::new()));
+                }
+                if let Some(DynamicValue::Map(m)) = self.fields.get_mut(&tag) {
+                    m.insert(mk, v_val);
+                }
+                continue;
+            }
+
+            // Repeated field
+            if field.label == FieldLabel::Repeated {
+                let needs_init = match self.fields.get(&tag) {
+                    Some(DynamicValue::List(_)) => false,
+                    _ => true,
+                };
+                if needs_init {
+                    self.fields.insert(tag, DynamicValue::List(Vec::new()));
+                }
+                if wt == WireType::LengthDelimited && field.field_type.is_packable() {
+                    let mut packed = decode_len_delimited(&mut buf)?;
+                    let elem_wt = expected_wire_type(&field.field_type);
+                    while !packed.is_empty() {
+                        let v =
+                            decode_single_value(set, &field.field_type, elem_wt, &mut packed, ctx)?;
+                        if let Some(DynamicValue::List(list)) = self.fields.get_mut(&tag) {
+                            list.push(v);
+                        }
+                    }
+                } else {
+                    let v = decode_single_value(set, &field.field_type, wt, &mut buf, ctx)?;
+                    if let Some(DynamicValue::List(list)) = self.fields.get_mut(&tag) {
+                        list.push(v);
+                    }
+                }
+                continue;
+            }
+
+            // Singular embedded message merges recursively
+            if let FieldType::Message(sub_name) = &field.field_type {
+                if wt != WireType::LengthDelimited {
+                    return Err(Error::wire_mismatch("length-delimited", wt.as_u32()));
+                }
+                let inner_ctx = ctx.enter()?;
+                let slice = decode_len_delimited(&mut buf)?;
+                let Some(sub_desc) = set.find_message(sub_name.as_str()) else {
+                    return Err(Error::schema(
+                        format!("missing message descriptor `{}`", sub_name),
+                    ));
+                };
+                let needs_init = match self.fields.get(&tag) {
+                    Some(DynamicValue::Message(_)) => false,
+                    _ => true,
+                };
+                if needs_init {
+                    self.fields
+                        .insert(tag, DynamicValue::Message(DynamicMessage::new()));
+                }
+                if let Some(DynamicValue::Message(sub_msg)) = self.fields.get_mut(&tag) {
+                    sub_msg.merge_with_ctx(set, sub_desc, slice, inner_ctx)?;
+                }
+                continue;
+            }
+
+            let val = decode_single_value(set, &field.field_type, wt, &mut buf, ctx)?;
+            self.fields.insert(tag, val);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_into(
+        &self,
+        set: &FileDescriptorSet,
+        desc: &MessageDescriptor,
+        syntax: Syntax,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        for field in desc.fields.iter() {
+            let Some(val) = self.fields.get(&field.number) else {
+                continue;
+            };
+            let explicit =
+                syntax == Syntax::Proto2 || field.proto3_optional || field.oneof_index.is_some();
+
+            // Map field
+            if let Some(entry_desc) = map_entry_descriptor(set, field) {
+                let DynamicValue::Map(m) = val else {
+                    return Err(Error::invalid_data(
+                        format!(
+                        "expected Map value for field `{}`",
+                        field.name
+                    ),
+                    ));
+                };
+                let Some(kf) = entry_desc.field_by_number(1) else {
+                    return Err(Error::schema(
+                        format!("map entry `{}` missing key field 1", entry_desc.full_name),
+                    ));
+                };
+                let Some(vf) = entry_desc.field_by_number(2) else {
+                    return Err(Error::schema(
+                        format!("map entry `{}` missing value field 2", entry_desc.full_name),
+                    ));
+                };
+                for (mk, mv) in m.iter() {
+                    let mut entry_buf = Vec::new();
+                    let k_dyn = map_key_to_dynamic(mk);
+                    encode_scalar_or_msg(set, kf, &k_dyn, false, &mut entry_buf)?;
+                    encode_scalar_or_msg(set, vf, mv, false, &mut entry_buf)?;
+                    encode_key(field.number, WireType::LengthDelimited, out);
+                    encode_varint(entry_buf.len() as u64, out);
+                    out.extend_from_slice(entry_buf.as_slice());
+                }
+                continue;
+            }
+
+            // Repeated field
+            if field.label == FieldLabel::Repeated {
+                let DynamicValue::List(items) = val else {
+                    return Err(Error::invalid_data(
+                        format!(
+                        "expected List value for repeated field `{}`",
+                        field.name
+                    ),
+                    ));
+                };
+                if items.is_empty() {
+                    continue;
+                }
+                if field.is_packed(syntax) {
+                    let mut packed = Vec::new();
+                    for item in items.iter() {
+                        encode_raw_scalar(&field.field_type, item, &mut packed)?;
+                    }
+                    encode_key(field.number, WireType::LengthDelimited, out);
+                    encode_varint(packed.len() as u64, out);
+                    out.extend_from_slice(packed.as_slice());
+                } else {
+                    for item in items.iter() {
+                        encode_scalar_or_msg(set, field, item, true, out)?;
+                    }
+                }
+                continue;
+            }
+
+            encode_scalar_or_msg(set, field, val, explicit, out)?;
+        }
+        self.unknown_fields.encode(out);
+        Ok(())
+    }
+}
+
+pub(crate) fn map_entry_descriptor<'a>(
+    set: &'a FileDescriptorSet,
+    field: &FieldDescriptor,
+) -> Option<&'a MessageDescriptor> {
+    if field.label != FieldLabel::Repeated {
+        return None;
+    }
+    if let FieldType::Message(name) = &field.field_type {
+        if let Some(m) = set.find_message(name.as_str()) {
+            if m.is_map_entry {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+fn expected_wire_type(ft: &FieldType) -> WireType {
+    match ft {
+        FieldType::Double | FieldType::Fixed64 | FieldType::SFixed64 => WireType::SixtyFourBit,
+        FieldType::Float | FieldType::Fixed32 | FieldType::SFixed32 => WireType::ThirtyTwoBit,
+        FieldType::String | FieldType::Bytes | FieldType::Message(_) => WireType::LengthDelimited,
+        _ => WireType::Varint,
+    }
+}
+
+fn decode_single_value(
+    set: &FileDescriptorSet,
+    ft: &FieldType,
+    wt: WireType,
+    buf: &mut &[u8],
+    ctx: DecodeContext,
+) -> Result<DynamicValue> {
+    let exp = expected_wire_type(ft);
+    if wt != exp {
+        return Err(Error::wire_mismatch("matching wire type", wt.as_u32()));
+    }
+    match ft {
+        FieldType::Double => Ok(DynamicValue::F64(decode_f64(buf)?)),
+        FieldType::Float => Ok(DynamicValue::F32(decode_f32(buf)?)),
+        FieldType::Int64 => Ok(DynamicValue::I64(decode_varint(buf)? as i64)),
+        FieldType::UInt64 => Ok(DynamicValue::U64(decode_varint(buf)?)),
+        FieldType::Int32 => Ok(DynamicValue::I32(decode_varint(buf)? as i32)),
+        FieldType::Fixed64 => Ok(DynamicValue::U64(decode_fixed64(buf)?)),
+        FieldType::Fixed32 => Ok(DynamicValue::U32(decode_fixed32(buf)?)),
+        FieldType::Bool => Ok(DynamicValue::Bool(decode_varint(buf)? != 0)),
+        FieldType::String => {
+            let b = decode_len_delimited(buf)?;
+            match str::from_utf8(b) {
+                Ok(s) => Ok(DynamicValue::String(s.to_string())),
+                Err(_) => Err(Error::invalid_utf8()),
+            }
+        }
+        FieldType::Bytes => Ok(DynamicValue::Bytes(decode_len_delimited(buf)?.to_vec())),
+        FieldType::UInt32 => Ok(DynamicValue::U32(decode_varint(buf)? as u32)),
+        FieldType::SFixed32 => Ok(DynamicValue::I32(decode_fixed32(buf)? as i32)),
+        FieldType::SFixed64 => Ok(DynamicValue::I64(decode_fixed64(buf)? as i64)),
+        FieldType::SInt32 => Ok(DynamicValue::I32(zigzag_decode_i32(
+            decode_varint(buf)? as u32
+        ))),
+        FieldType::SInt64 => Ok(DynamicValue::I64(zigzag_decode_i64(decode_varint(buf)?))),
+        FieldType::Enum(_) => Ok(DynamicValue::Enum(decode_varint(buf)? as i32)),
+        FieldType::Message(name) => {
+            let inner_ctx = ctx.enter()?;
+            let slice = decode_len_delimited(buf)?;
+            let Some(sub_desc) = set.find_message(name.as_str()) else {
+                return Err(Error::schema(
+                    format!("missing message descriptor `{}`", name),
+                ));
+            };
+            let mut sub = DynamicMessage::new();
+            sub.merge_with_ctx(set, sub_desc, slice, inner_ctx)?;
+            Ok(DynamicValue::Message(sub))
+        }
+        FieldType::Unresolved(n) => Err(Error::schema(format!("unresolved type `{}`", n))),
+    }
+}
+
+fn is_default_dynamic(val: &DynamicValue) -> bool {
+    match val {
+        DynamicValue::Bool(b) => !*b,
+        DynamicValue::I32(v) => *v == 0,
+        DynamicValue::I64(v) => *v == 0,
+        DynamicValue::U32(v) => *v == 0,
+        DynamicValue::U64(v) => *v == 0,
+        DynamicValue::F32(v) => v.to_bits() == 0,
+        DynamicValue::F64(v) => v.to_bits() == 0,
+        DynamicValue::String(s) => s.is_empty(),
+        DynamicValue::Bytes(b) => b.is_empty(),
+        DynamicValue::Enum(e) => *e == 0,
+        _ => false,
+    }
+}
+
+fn encode_raw_scalar(ft: &FieldType, val: &DynamicValue, out: &mut Vec<u8>) -> Result<()> {
+    match (ft, val) {
+        (FieldType::Double, DynamicValue::F64(v)) => encode_f64(*v, out),
+        (FieldType::Float, DynamicValue::F32(v)) => encode_f32(*v, out),
+        (FieldType::Int64, DynamicValue::I64(v)) => encode_varint(*v as u64, out),
+        (FieldType::UInt64, DynamicValue::U64(v)) => encode_varint(*v, out),
+        (FieldType::Int32, DynamicValue::I32(v)) => encode_varint((*v as i64) as u64, out),
+        (FieldType::Fixed64, DynamicValue::U64(v)) => encode_fixed64(*v, out),
+        (FieldType::Fixed32, DynamicValue::U32(v)) => encode_fixed32(*v, out),
+        (FieldType::Bool, DynamicValue::Bool(v)) => out.push(if *v { 1 } else { 0 }),
+        (FieldType::UInt32, DynamicValue::U32(v)) => encode_varint(*v as u64, out),
+        (FieldType::SFixed32, DynamicValue::I32(v)) => encode_fixed32(*v as u32, out),
+        (FieldType::SFixed64, DynamicValue::I64(v)) => encode_fixed64(*v as u64, out),
+        (FieldType::SInt32, DynamicValue::I32(v)) => {
+            encode_varint(zigzag_encode_i32(*v) as u64, out)
+        }
+        (FieldType::SInt64, DynamicValue::I64(v)) => encode_varint(zigzag_encode_i64(*v), out),
+        (FieldType::Enum(_), DynamicValue::Enum(v)) => encode_varint((*v as i64) as u64, out),
+        (FieldType::Enum(_), DynamicValue::I32(v)) => encode_varint((*v as i64) as u64, out),
+        _ => {
+            return Err(Error::invalid_data(
+                format!(
+                "dynamic value type mismatch for {:?}",
+                ft
+            ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_scalar_or_msg(
+    set: &FileDescriptorSet,
+    field: &FieldDescriptor,
+    val: &DynamicValue,
+    always: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if !always && is_default_dynamic(val) {
+        return Ok(());
+    }
+    match (&field.field_type, val) {
+        (FieldType::String, DynamicValue::String(s)) => {
+            encode_key(field.number, WireType::LengthDelimited, out);
+            encode_varint(s.len() as u64, out);
+            out.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+        (FieldType::Bytes, DynamicValue::Bytes(b)) => {
+            encode_key(field.number, WireType::LengthDelimited, out);
+            encode_varint(b.len() as u64, out);
+            out.extend_from_slice(b.as_slice());
+            Ok(())
+        }
+        (FieldType::Message(name), DynamicValue::Message(sub)) => {
+            let Some(sub_desc) = set.find_message(name.as_str()) else {
+                return Err(Error::schema(
+                    format!("missing message descriptor `{}`", name),
+                ));
+            };
+            let sub_syntax = set.syntax_for_message(sub_desc.full_name.as_str());
+            let mut sub_buf = Vec::new();
+            sub.encode_into(set, sub_desc, sub_syntax, &mut sub_buf)?;
+            encode_key(field.number, WireType::LengthDelimited, out);
+            encode_varint(sub_buf.len() as u64, out);
+            out.extend_from_slice(sub_buf.as_slice());
+            Ok(())
+        }
+        _ => {
+            encode_key(field.number, expected_wire_type(&field.field_type), out);
+            encode_raw_scalar(&field.field_type, val, out)
+        }
+    }
+}
+
+fn default_value_for(ft: &FieldType) -> DynamicValue {
+    match ft {
+        FieldType::Double => DynamicValue::F64(0.0),
+        FieldType::Float => DynamicValue::F32(0.0),
+        FieldType::Int64 | FieldType::SFixed64 | FieldType::SInt64 => DynamicValue::I64(0),
+        FieldType::UInt64 | FieldType::Fixed64 => DynamicValue::U64(0),
+        FieldType::Int32 | FieldType::SFixed32 | FieldType::SInt32 => DynamicValue::I32(0),
+        FieldType::UInt32 | FieldType::Fixed32 => DynamicValue::U32(0),
+        FieldType::Bool => DynamicValue::Bool(false),
+        FieldType::String => DynamicValue::String(String::new()),
+        FieldType::Bytes => DynamicValue::Bytes(Vec::new()),
+        FieldType::Enum(_) => DynamicValue::Enum(0),
+        FieldType::Message(_) | FieldType::Unresolved(_) => {
+            DynamicValue::Message(DynamicMessage::new())
+        }
+    }
+}
+
+fn dynamic_to_map_key(v: DynamicValue) -> Result<MapKey> {
+    match v {
+        DynamicValue::Bool(b) => Ok(MapKey::Bool(b)),
+        DynamicValue::I32(n) => Ok(MapKey::I32(n)),
+        DynamicValue::I64(n) => Ok(MapKey::I64(n)),
+        DynamicValue::U32(n) => Ok(MapKey::U32(n)),
+        DynamicValue::U64(n) => Ok(MapKey::U64(n)),
+        DynamicValue::String(s) => Ok(MapKey::String(s)),
+        _ => Err(Error::invalid_data(
+            "invalid protobuf map key type".to_string(),
+        )),
+    }
+}
+
+fn map_key_to_dynamic(k: &MapKey) -> DynamicValue {
+    match k {
+        MapKey::Bool(b) => DynamicValue::Bool(*b),
+        MapKey::I32(n) => DynamicValue::I32(*n),
+        MapKey::I64(n) => DynamicValue::I64(*n),
+        MapKey::U32(n) => DynamicValue::U32(*n),
+        MapKey::U64(n) => DynamicValue::U64(*n),
+        MapKey::String(s) => DynamicValue::String(s.clone()),
+    }
+}

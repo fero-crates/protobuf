@@ -1,0 +1,169 @@
+//! Error types for Protocol Buffers encoding, decoding, schema parsing, and
+//! code generation.
+
+use std::{
+    convert::From,
+    fmt::{self, Debug, Display},
+    io,
+    option::Option::{self, None, Some},
+    result::Result as StdResult,
+    string::{String, ToString},
+};
+
+/// Alias for a `Result` with the error type [`Error`].
+pub type Result<T> = StdResult<T, Error>;
+
+/// Categories of [`Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The input buffer ended before a value could be completely decoded.
+    UnexpectedEof,
+    /// A varint exceeded 10 bytes or overflowed 64 bits.
+    InvalidVarint,
+    /// A field key contained an invalid wire type (6 or 7).
+    InvalidWireType,
+    /// A field tag was `0` or exceeded `536_870_911`.
+    InvalidTag,
+    /// A wire type did not match the expected type for a field.
+    WireTypeMismatch,
+    /// A `string` field contained invalid UTF-8 bytes.
+    InvalidUtf8,
+    /// Nested message or group depth exceeded the configured recursion limit.
+    RecursionLimitExceeded,
+    /// A group's closing tag did not match its opening tag.
+    UnmatchedGroup,
+    /// An unknown or invalid value was encountered (for example, an invalid
+    /// `Timestamp`, `Duration`, or `Any` type URL).
+    InvalidData,
+    /// Parsing or resolving a `.proto` schema failed.
+    Schema,
+    /// An I/O error occurred while reading or writing files.
+    Io,
+}
+
+/// An error produced by Protocol Buffers operations.
+pub struct Error {
+    kind: ErrorKind,
+    msg: String,
+    io: Option<io::Error>,
+}
+
+impl Error {
+    /// Creates a new error with the given [`ErrorKind`] and message.
+    pub fn new(kind: ErrorKind, msg: String) -> Error {
+        Error {
+            kind,
+            msg,
+            io: None,
+        }
+    }
+
+    /// Returns the [`ErrorKind`] of this error.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the human-readable error message.
+    pub fn message(&self) -> &str {
+        self.msg.as_str()
+    }
+
+    pub(crate) fn eof() -> Error {
+        Error::new(
+            ErrorKind::UnexpectedEof,
+            "unexpected end of protobuf buffer".to_string(),
+        )
+    }
+
+    pub(crate) fn invalid_varint() -> Error {
+        Error::new(
+            ErrorKind::InvalidVarint,
+            "invalid or overflowing varint".to_string(),
+        )
+    }
+
+    pub(crate) fn invalid_wire_type(raw: u32) -> Error {
+        Error::new(
+            ErrorKind::InvalidWireType,
+            format!("invalid protobuf wire type {}", raw),
+        )
+    }
+
+    pub(crate) fn invalid_tag(tag: u32) -> Error {
+        Error::new(
+            ErrorKind::InvalidTag,
+            format!("invalid protobuf field tag {}", tag),
+        )
+    }
+
+    pub(crate) fn wire_mismatch(expected: &str, got: u32) -> Error {
+        Error::new(
+            ErrorKind::WireTypeMismatch,
+            format!("wire type mismatch: expected {}, got wire type {}", expected, got),
+        )
+    }
+
+    pub(crate) fn invalid_utf8() -> Error {
+        Error::new(
+            ErrorKind::InvalidUtf8,
+            "invalid UTF-8 in protobuf string field".to_string(),
+        )
+    }
+
+    pub(crate) fn recursion_limit() -> Error {
+        Error::new(
+            ErrorKind::RecursionLimitExceeded,
+            "protobuf recursion limit exceeded".to_string(),
+        )
+    }
+
+    pub(crate) fn unmatched_group(expected: u32, got: u32) -> Error {
+        Error::new(
+            ErrorKind::UnmatchedGroup,
+            format!("unmatched group end tag: expected {}, got {}", expected, got),
+        )
+    }
+
+    pub(crate) fn invalid_data(msg: String) -> Error {
+        Error::new(ErrorKind::InvalidData, msg)
+    }
+
+    pub(crate) fn schema(msg: String) -> Error {
+        Error::new(ErrorKind::Schema, msg)
+    }
+
+    pub(crate) fn io(e: io::Error) -> Error {
+        Error {
+            kind: ErrorKind::Io,
+            msg: e.to_string(),
+            io: Some(e),
+        }
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_fmt(format_args!("protobuf: {}", self.msg))
+    }
+}
+
+impl Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.io {
+            Some(e) => Some(e),
+            None => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error::io(e)
+    }
+}

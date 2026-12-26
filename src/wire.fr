@@ -1,0 +1,527 @@
+//! Low-level Protocol Buffers binary wire-format primitives.
+//!
+//! Provides varint (LEB128), ZigZag, fixed-width little-endian, key/tag,
+//! length-delimited, field-skipping, and [`UnknownFields`] support.
+
+use std::{slice, vec::Vec};
+
+use crate::error::{Error, Result};
+
+/// Default maximum nesting depth for embedded messages and groups (`100`,
+/// matching the official Protocol Buffers implementation).
+pub const DEFAULT_RECURSION_LIMIT: u32 = 100;
+
+/// Maximum valid Protocol Buffers field number (`2^29 - 1 = 536_870_911`).
+pub const MAX_TAG: u32 = 536_870_911;
+
+/// First reserved internal field number (`19000`).
+pub const RESERVED_TAG_START: u32 = 19000;
+
+/// Last reserved internal field number (`19999`).
+pub const RESERVED_TAG_END: u32 = 19999;
+
+/// Protocol Buffers wire type (3-bit tag suffix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WireType {
+    /// Varint (`int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`, `bool`, `enum`).
+    Varint = 0,
+    /// 64-bit little-endian (`fixed64`, `sfixed64`, `double`).
+    SixtyFourBit = 1,
+    /// Length-delimited (`string`, `bytes`, embedded messages, packed repeated fields).
+    LengthDelimited = 2,
+    /// Deprecated proto2 start-group marker.
+    StartGroup = 3,
+    /// Deprecated proto2 end-group marker.
+    EndGroup = 4,
+    /// 32-bit little-endian (`fixed32`, `sfixed32`, `float`).
+    ThirtyTwoBit = 5,
+}
+
+impl WireType {
+    /// Converts a 3-bit numeric wire type into a [`WireType`].
+    pub fn from_u32(v: u32) -> Result<WireType> {
+        match v {
+            0 => Ok(WireType::Varint),
+            1 => Ok(WireType::SixtyFourBit),
+            2 => Ok(WireType::LengthDelimited),
+            3 => Ok(WireType::StartGroup),
+            4 => Ok(WireType::EndGroup),
+            5 => Ok(WireType::ThirtyTwoBit),
+            _ => Err(Error::invalid_wire_type(v)),
+        }
+    }
+
+    /// Returns the 3-bit numeric wire type value (`0..=5`).
+    pub fn as_u32(self) -> u32 {
+        match self {
+            WireType::Varint => 0,
+            WireType::SixtyFourBit => 1,
+            WireType::LengthDelimited => 2,
+            WireType::StartGroup => 3,
+            WireType::EndGroup => 4,
+            WireType::ThirtyTwoBit => 5,
+        }
+    }
+}
+
+/// Decoding context carrying the remaining recursion depth budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeContext {
+    recursion_limit: u32,
+}
+
+impl DecodeContext {
+    /// Creates a decode context with [`DEFAULT_RECURSION_LIMIT`].
+    pub fn new() -> DecodeContext {
+        DecodeContext {
+            recursion_limit: DEFAULT_RECURSION_LIMIT,
+        }
+    }
+
+    /// Creates a decode context with a custom recursion limit.
+    pub fn with_limit(recursion_limit: u32) -> DecodeContext {
+        DecodeContext { recursion_limit }
+    }
+
+    /// Returns the remaining recursion depth budget.
+    pub fn remaining_depth(&self) -> u32 {
+        self.recursion_limit
+    }
+
+    /// Consumes one level of nesting, returning an error if the limit is exhausted.
+    pub fn enter(self) -> Result<DecodeContext> {
+        if self.recursion_limit == 0 {
+            return Err(Error::recursion_limit());
+        }
+        Ok(DecodeContext {
+            recursion_limit: self.recursion_limit - 1,
+        })
+    }
+}
+
+impl Default for DecodeContext {
+    fn default() -> DecodeContext {
+        DecodeContext::new()
+    }
+}
+
+/// Returns whether `tag` is a valid user-assignable field number.
+pub fn is_valid_tag(tag: u32) -> bool {
+    tag >= 1 && tag <= MAX_TAG && !(tag >= RESERVED_TAG_START && tag <= RESERVED_TAG_END)
+}
+
+/// Encodes an unsigned 64-bit integer as a base-128 varint.
+///
+/// # Examples
+///
+/// ```
+/// use protobuf::wire::{decode_varint, encode_varint};
+///
+/// let mut buf = Vec::new();
+/// encode_varint(150, &mut buf);
+/// assert_eq!(buf, vec![0x96, 0x01]);
+/// let mut slice = buf.as_slice();
+/// assert_eq!(decode_varint(&mut slice).unwrap(), 150);
+/// ```
+pub fn encode_varint(mut value: u64, buf: &mut Vec<u8>) {
+    while value >= 0x80 {
+        buf.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    buf.push(value as u8);
+}
+
+/// Returns the encoded byte length of `value` as a base-128 varint (`1..=10`).
+pub fn encoded_len_varint(value: u64) -> usize {
+    if value < (1u64 << 7) {
+        1
+    } else if value < (1u64 << 14) {
+        2
+    } else if value < (1u64 << 21) {
+        3
+    } else if value < (1u64 << 28) {
+        4
+    } else if value < (1u64 << 35) {
+        5
+    } else if value < (1u64 << 42) {
+        6
+    } else if value < (1u64 << 49) {
+        7
+    } else if value < (1u64 << 56) {
+        8
+    } else if value < (1u64 << 63) {
+        9
+    } else {
+        10
+    }
+}
+
+/// Decodes a base-128 varint from `buf`, advancing the slice.
+pub fn decode_varint(buf: &mut &[u8]) -> Result<u64> {
+    let bytes = *buf;
+    if bytes.is_empty() {
+        return Err(Error::eof());
+    }
+    // Fast path for single-byte varints (common for tags and small ints).
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        *buf = &bytes[1..];
+        return Ok(b0 as u64);
+    }
+
+    let mut result: u64 = (b0 & 0x7f) as u64;
+    let mut shift: u32 = 7;
+    let mut i: usize = 1;
+    while i < bytes.len() && i < 10 {
+        let b = bytes[i];
+        if i == 9 && b > 0x01 {
+            return Err(Error::invalid_varint());
+        }
+        result |= ((b & 0x7f) as u64) << shift;
+        i += 1;
+        if b < 0x80 {
+            *buf = &bytes[i..];
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    if i >= 10 {
+        Err(Error::invalid_varint())
+    } else {
+        Err(Error::eof())
+    }
+}
+
+/// ZigZag-encodes a signed 32-bit integer (`sint32`).
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
+}
+
+/// ZigZag-decodes an unsigned 32-bit integer into `i32` (`sint32`).
+pub fn zigzag_decode_i32(v: u32) -> i32 {
+    ((v >> 1) as i32) ^ -((v & 1) as i32)
+}
+
+/// ZigZag-encodes a signed 64-bit integer (`sint64`).
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+/// ZigZag-decodes an unsigned 64-bit integer into `i64` (`sint64`).
+pub fn zigzag_decode_i64(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Encodes a field key (`(tag << 3) | wire_type`).
+pub fn encode_key(tag: u32, wire_type: WireType, buf: &mut Vec<u8>) {
+    let key = ((tag as u64) << 3) | (wire_type.as_u32() as u64);
+    encode_varint(key, buf);
+}
+
+/// Returns the encoded byte length of a field key for `tag`.
+pub fn key_len(tag: u32) -> usize {
+    encoded_len_varint((tag as u64) << 3)
+}
+
+/// Decodes a field key into `(tag, wire_type)`, advancing `buf`.
+pub fn decode_key(buf: &mut &[u8]) -> Result<(u32, WireType)> {
+    let key = decode_varint(buf)?;
+    if key > u32::MAX as u64 {
+        return Err(Error::invalid_tag(0));
+    }
+    let key32 = key as u32;
+    let tag = key32 >> 3;
+    if tag == 0 {
+        return Err(Error::invalid_tag(0));
+    }
+    let wire_type = WireType::from_u32(key32 & 0x07)?;
+    Ok((tag, wire_type))
+}
+
+/// Encodes a 32-bit little-endian fixed integer.
+pub fn encode_fixed32(value: u32, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Decodes a 32-bit little-endian fixed integer.
+pub fn decode_fixed32(buf: &mut &[u8]) -> Result<u32> {
+    if buf.len() < 4 {
+        return Err(Error::eof());
+    }
+    let v = u32::from_le_bytes([(*buf)[0], (*buf)[1], (*buf)[2], (*buf)[3]]);
+    *buf = &(*buf)[4..];
+    Ok(v)
+}
+
+/// Encodes a 64-bit little-endian fixed integer.
+pub fn encode_fixed64(value: u64, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Decodes a 64-bit little-endian fixed integer.
+pub fn decode_fixed64(buf: &mut &[u8]) -> Result<u64> {
+    if buf.len() < 8 {
+        return Err(Error::eof());
+    }
+    let b = *buf;
+    let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    *buf = &b[8..];
+    Ok(v)
+}
+
+/// Encodes a 32-bit IEEE 754 float in little-endian byte order.
+pub fn encode_f32(value: f32, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Decodes a 32-bit IEEE 754 float in little-endian byte order.
+pub fn decode_f32(buf: &mut &[u8]) -> Result<f32> {
+    Ok(f32::from_bits(decode_fixed32(buf)?))
+}
+
+/// Encodes a 64-bit IEEE 754 float in little-endian byte order.
+pub fn encode_f64(value: f64, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Decodes a 64-bit IEEE 754 float in little-endian byte order.
+pub fn decode_f64(buf: &mut &[u8]) -> Result<f64> {
+    Ok(f64::from_bits(decode_fixed64(buf)?))
+}
+
+/// Decodes a length-delimited byte slice without copying, advancing `buf`.
+pub fn decode_len_delimited<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = decode_varint(buf)?;
+    if len > buf.len() as u64 {
+        return Err(Error::eof());
+    }
+    let len = len as usize;
+    let slice = &(*buf)[..len];
+    *buf = &(*buf)[len..];
+    Ok(slice)
+}
+
+/// Skips a single wire field of the given `wire_type`, including nested
+/// legacy groups up to `ctx.remaining_depth()`.
+pub fn skip_field(
+    wire_type: WireType,
+    tag: u32,
+    buf: &mut &[u8],
+    ctx: DecodeContext,
+) -> Result<()> {
+    match wire_type {
+        WireType::Varint => {
+            let _ = decode_varint(buf)?;
+            Ok(())
+        }
+        WireType::SixtyFourBit => {
+            let _ = decode_fixed64(buf)?;
+            Ok(())
+        }
+        WireType::LengthDelimited => {
+            let _ = decode_len_delimited(buf)?;
+            Ok(())
+        }
+        WireType::ThirtyTwoBit => {
+            let _ = decode_fixed32(buf)?;
+            Ok(())
+        }
+        WireType::StartGroup => {
+            let inner_ctx = ctx.enter()?;
+            loop {
+                let (inner_tag, inner_wt) = decode_key(buf)?;
+                if inner_wt == WireType::EndGroup {
+                    if inner_tag != tag {
+                        return Err(Error::unmatched_group(tag, inner_tag));
+                    }
+                    return Ok(());
+                }
+                skip_field(inner_wt, inner_tag, buf, inner_ctx)?;
+            }
+        }
+        WireType::EndGroup => Err(Error::unmatched_group(0, tag)),
+    }
+}
+
+/// Raw wire value stored inside an [`UnknownField`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnknownValue {
+    /// Varint payload (`wire_type = 0`).
+    Varint(u64),
+    /// 64-bit fixed payload (`wire_type = 1`).
+    Fixed64(u64),
+    /// Length-delimited byte payload (`wire_type = 2`).
+    LengthDelimited(Vec<u8>),
+    /// 32-bit fixed payload (`wire_type = 5`).
+    Fixed32(u32),
+    /// Legacy proto2 group payload (`wire_type = 3..4`).
+    Group(Vec<UnknownField>),
+}
+
+/// A single unrecognized field preserved during decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownField {
+    /// Field number from the wire key.
+    pub tag: u32,
+    /// Raw decoded wire value.
+    pub value: UnknownValue,
+}
+
+impl UnknownField {
+    /// Encodes this unknown field back to wire bytes.
+    pub fn encode(&self, buf: &mut Vec<u8>) {
+        match &self.value {
+            UnknownValue::Varint(v) => {
+                encode_key(self.tag, WireType::Varint, buf);
+                encode_varint(*v, buf);
+            }
+            UnknownValue::Fixed64(v) => {
+                encode_key(self.tag, WireType::SixtyFourBit, buf);
+                encode_fixed64(*v, buf);
+            }
+            UnknownValue::LengthDelimited(bytes) => {
+                encode_key(self.tag, WireType::LengthDelimited, buf);
+                encode_varint(bytes.len() as u64, buf);
+                buf.extend_from_slice(bytes.as_slice());
+            }
+            UnknownValue::Fixed32(v) => {
+                encode_key(self.tag, WireType::ThirtyTwoBit, buf);
+                encode_fixed32(*v, buf);
+            }
+            UnknownValue::Group(fields) => {
+                encode_key(self.tag, WireType::StartGroup, buf);
+                for f in fields.iter() {
+                    f.encode(buf);
+                }
+                encode_key(self.tag, WireType::EndGroup, buf);
+            }
+        }
+    }
+
+    /// Returns the encoded wire byte length of this unknown field.
+    pub fn encoded_len(&self) -> usize {
+        match &self.value {
+            UnknownValue::Varint(v) => key_len(self.tag) + encoded_len_varint(*v),
+            UnknownValue::Fixed64(_) => key_len(self.tag) + 8,
+            UnknownValue::LengthDelimited(bytes) => {
+                key_len(self.tag) + encoded_len_varint(bytes.len() as u64) + bytes.len()
+            }
+            UnknownValue::Fixed32(_) => key_len(self.tag) + 4,
+            UnknownValue::Group(fields) => {
+                let mut n = key_len(self.tag) * 2;
+                for f in fields.iter() {
+                    n += f.encoded_len();
+                }
+                n
+            }
+        }
+    }
+}
+
+/// Ordered collection of unrecognized wire fields preserved by a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnknownFields {
+    fields: Vec<UnknownField>,
+}
+
+impl UnknownFields {
+    /// Creates an empty `UnknownFields` collection.
+    pub fn new() -> UnknownFields {
+        UnknownFields { fields: Vec::new() }
+    }
+
+    /// Returns `true` if no unknown fields have been captured.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Returns the number of captured unknown fields.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Clears all captured unknown fields.
+    pub fn clear(&mut self) {
+        self.fields.clear();
+    }
+
+    /// Appends an already-constructed [`UnknownField`].
+    pub fn push(&mut self, field: UnknownField) {
+        self.fields.push(field);
+    }
+
+    /// Returns an iterator over captured unknown fields.
+    pub fn iter(&self) -> slice::Iter<UnknownField> {
+        self.fields.iter()
+    }
+
+    /// Returns the underlying slice of unknown fields.
+    pub fn as_slice(&self) -> &[UnknownField] {
+        self.fields.as_slice()
+    }
+
+    /// Decodes a single unknown field from `buf` and appends it.
+    pub fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let value = decode_unknown_value(tag, wire_type, buf, ctx)?;
+        self.fields.push(UnknownField { tag, value });
+        Ok(())
+    }
+
+    /// Encodes all captured unknown fields back into `buf`.
+    pub fn encode(&self, buf: &mut Vec<u8>) {
+        for f in self.fields.iter() {
+            f.encode(buf);
+        }
+    }
+
+    /// Returns the total encoded wire byte length of all captured unknown fields.
+    pub fn encoded_len(&self) -> usize {
+        let mut total = 0usize;
+        for f in self.fields.iter() {
+            total += f.encoded_len();
+        }
+        total
+    }
+}
+
+fn decode_unknown_value(
+    tag: u32,
+    wire_type: WireType,
+    buf: &mut &[u8],
+    ctx: DecodeContext,
+) -> Result<UnknownValue> {
+    match wire_type {
+        WireType::Varint => Ok(UnknownValue::Varint(decode_varint(buf)?)),
+        WireType::SixtyFourBit => Ok(UnknownValue::Fixed64(decode_fixed64(buf)?)),
+        WireType::LengthDelimited => {
+            let bytes = decode_len_delimited(buf)?;
+            Ok(UnknownValue::LengthDelimited(bytes.to_vec()))
+        }
+        WireType::ThirtyTwoBit => Ok(UnknownValue::Fixed32(decode_fixed32(buf)?)),
+        WireType::StartGroup => {
+            let inner_ctx = ctx.enter()?;
+            let mut group = Vec::new();
+            loop {
+                let (inner_tag, inner_wt) = decode_key(buf)?;
+                if inner_wt == WireType::EndGroup {
+                    if inner_tag != tag {
+                        return Err(Error::unmatched_group(tag, inner_tag));
+                    }
+                    return Ok(UnknownValue::Group(group));
+                }
+                let val = decode_unknown_value(inner_tag, inner_wt, buf, inner_ctx)?;
+                group.push(UnknownField {
+                    tag: inner_tag,
+                    value: val,
+                });
+            }
+        }
+        WireType::EndGroup => Err(Error::unmatched_group(0, tag)),
+    }
+}

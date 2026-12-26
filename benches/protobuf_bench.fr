@@ -1,0 +1,61 @@
+use std::bench::{Bencher, black_box};
+
+use protobuf::{Enumeration, Message};
+
+#[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Level {
+    #[default]
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct LogEntry {
+    #[proto(tag = 1)]
+    timestamp: i64,
+    #[proto(tag = 2, enumeration)]
+    level: Level,
+    #[proto(tag = 3)]
+    service: String,
+    #[proto(tag = 4)]
+    message: String,
+    #[proto(tag = 5)]
+    metrics: Vec<i32>,
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct LogBatch {
+    #[proto(tag = 1)]
+    entries: Vec<LogEntry>,
+}
+
+fn sample_batch() -> LogBatch {
+    let mut entries = Vec::with_capacity(200);
+    for i in 0..200i64 {
+        entries.push(LogEntry {
+            timestamp: 1_735_000_000 + i,
+            level: if i % 10 == 0 {
+                Level::Warn
+            } else {
+                Level::Info
+            },
+            service: "gateway".to_string(),
+            message: format!("handled request #{}", i),
+            metrics: vec![1, 2, 3, 4, 5, i as i32],
+        });
+    }
+    LogBatch { entries }
+}
+
+#[bench]
+fn encode_log_batch(b: &mut Bencher) {
+    let batch = sample_batch();
+    b.iter(|| black_box(&batch).encode_to_vec());
+}
+
+#[bench]
+fn decode_log_batch(b: &mut Bencher) {
+    let bytes = sample_batch().encode_to_vec();
+    b.iter(|| LogBatch::decode(black_box(bytes.as_slice())).unwrap());
+}

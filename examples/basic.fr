@@ -1,0 +1,52 @@
+use std::collections::BTreeMap;
+
+use protobuf::prelude::*;
+
+#[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Priority {
+    #[default]
+    Normal = 0,
+    High = 1,
+    Critical = 2,
+}
+
+#[derive(Oneof, Clone, Debug, PartialEq)]
+enum Action {
+    #[proto(tag = 5)]
+    RedirectUrl(String),
+    #[proto(tag = 6, sint32)]
+    RetryAfterSec(i32),
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct Task {
+    #[proto(tag = 1)]
+    id: u64,
+    #[proto(tag = 2)]
+    title: String,
+    #[proto(tag = 3, enumeration)]
+    priority: Priority,
+    #[proto(tag = 4)]
+    labels: BTreeMap<String, String>,
+    #[proto(oneof, tags = "5, 6")]
+    action: Option<Action>,
+}
+
+fn main() {
+    let mut labels = BTreeMap::new();
+    labels.insert("team".to_string(), "platform".to_string());
+    let task = Task {
+        id: 1001,
+        title: "Ship protobuf crate".to_string(),
+        priority: Priority::High,
+        labels,
+        action: Some(Action::RetryAfterSec(30)),
+    };
+
+    let bytes = task.encode_to_vec();
+    println!("Encoded Task ({} bytes)", bytes.len());
+
+    let decoded = Task::decode(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, task);
+    println!("Decoded Task: {:?}", decoded);
+}

@@ -1,0 +1,29 @@
+[package]
+name = "protobuf"
+version = "0.1.0"
+description = "Pure-Fero Protocol Buffers: wire codec, derive macros, Well-Known Types, .proto parser, DynamicMessage, codegen, and ProtoJSON"
+license = "MIT"
+repository = "https://github.com/fero-crates/protobuf"
+authors = ["Fero Contributors"]
+categories = ["encoding", "parser-implementations", "development-tools"]
+keywords = ["protobuf", "proto", "proto3", "serialization", "rpc"]
+
+[dependencies]
+json = { version = "0.1.7", optional = true }
+base64 = { version = "0.2.0", optional = true }
+serde = { version = "0.1.6", optional = true }
+chrono = { version = "0.2.0", optional = true }
+
+[bin-dependencies]
+cli = "0.2.0"
+
+[features]
+default = ["schema", "codegen"]
+schema = []
+codegen = ["schema"]
+json = ["schema", "dep:json", "dep:base64"]
+serde = ["dep:serde"]
+chrono = ["dep:chrono"]
+
+[doc]
+all-features = true

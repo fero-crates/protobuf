@@ -1,0 +1,805 @@
+//! Standard Google Protocol Buffers Well-Known Types (`google.protobuf.*`).
+//!
+//! Includes [`Timestamp`], [`Duration`], [`Any`], [`Empty`], [`FieldMask`],
+//! [`Struct`], [`Value`], [`ValueKind`], [`ListValue`], and scalar wrapper
+//! messages ([`DoubleValue`], [`FloatValue`], [`Int64Value`], [`UInt64Value`],
+//! [`Int32Value`], [`UInt32Value`], [`BoolValue`], [`StringValue`],
+//! [`BytesValue`]).
+
+use std::{
+    collections::BTreeMap,
+    option::Option::{self, None, Some},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use crate::{
+    encoding,
+    error::{Error, Result},
+    message::Message,
+    wire::{DecodeContext, WireType, skip_field},
+};
+
+const NANOS_PER_SEC: i32 = 1_000_000_000;
+
+/// `google.protobuf.Timestamp`: a point in time independent of any time zone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    /// UTC seconds since Unix epoch (`1970-01-01T00:00:00Z`).
+    pub seconds: i64,
+    /// Non-negative fractions of a second (`0..=999_999_999`).
+    pub nanos: i32,
+}
+
+impl Timestamp {
+    /// Creates a validated `Timestamp` (`nanos` must be in `0..1_000_000_000`).
+    pub fn new(seconds: i64, nanos: i32) -> Result<Timestamp> {
+        if nanos < 0 || nanos >= NANOS_PER_SEC {
+            return Err(Error::invalid_data(
+                format!(
+                "timestamp nanos {} out of range 0..1_000_000_000",
+                nanos
+            ),
+            ));
+        }
+        Ok(Timestamp { seconds, nanos })
+    }
+
+    /// Creates a `Timestamp` with whole Unix seconds and zero nanoseconds.
+    pub fn from_unix_secs(seconds: i64) -> Timestamp {
+        Timestamp { seconds, nanos: 0 }
+    }
+
+    /// Formats this timestamp as an RFC 3339 UTC string (for example,
+    /// `"2026-01-01T00:00:00Z"` or `"2026-01-01T00:00:00.123Z"`).
+    pub fn to_rfc3339(&self) -> String {
+        let days = self.seconds.div_euclid(86_400);
+        let secs_of_day = self.seconds.rem_euclid(86_400) as u32;
+        let (year, month, day) = civil_from_days(days);
+        let hour = secs_of_day / 3600;
+        let min = (secs_of_day % 3600) / 60;
+        let sec = secs_of_day % 60;
+        if self.nanos == 0 {
+            format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, hour, min, sec)
+        } else {
+            let mut frac = format!("{:09}", self.nanos);
+            while frac.ends_with('0') {
+                frac.pop();
+            }
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{}Z",
+                year, month, day, hour, min, sec, frac
+            )
+        }
+    }
+
+    /// Parses an RFC 3339 UTC or offset timestamp string into a [`Timestamp`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use protobuf::wkt::Timestamp;
+    ///
+    /// let ts = Timestamp::from_rfc3339("2025-01-01T08:00:00.5+08:00").unwrap();
+    /// assert_eq!(ts.to_rfc3339(), "2025-01-01T00:00:00.5Z");
+    /// ```
+    pub fn from_rfc3339(s: &str) -> Result<Timestamp> {
+        let b = s.as_bytes();
+        if b.len() < 20
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || (b[10] != b'T' && b[10] != b't')
+            || b[13] != b':'
+            || b[16] != b':'
+        {
+            return Err(Error::invalid_data(
+                format!("invalid RFC 3339 timestamp: {:?}", s),
+            ));
+        }
+        let year = parse_digits_bytes(&b[0..4], s)? as i64;
+        let month = parse_digits_bytes(&b[5..7], s)?;
+        let day = parse_digits_bytes(&b[8..10], s)?;
+        let hour = parse_digits_bytes(&b[11..13], s)? as i64;
+        let min = parse_digits_bytes(&b[14..16], s)? as i64;
+        let sec = parse_digits_bytes(&b[17..19], s)? as i64;
+        if year < 1
+            || year > 9999
+            || month < 1
+            || month > 12
+            || day < 1
+            || day > days_in_month(year, month)
+            || hour > 23
+            || min > 59
+            || sec > 59
+        {
+            return Err(Error::invalid_data(
+                format!("out-of-range RFC 3339 timestamp: {:?}", s),
+            ));
+        }
+        let mut idx = 19usize;
+        let mut nanos = 0i32;
+        if idx < b.len() && b[idx] == b'.' {
+            idx += 1;
+            let start = idx;
+            let mut scale = 100_000_000i32;
+            let mut frac_digits = 0usize;
+            while idx < b.len() && b[idx] >= b'0' && b[idx] <= b'9' {
+                frac_digits += 1;
+                if frac_digits > 9 {
+                    return Err(Error::invalid_data(
+                        format!("too many fractional digits in RFC 3339 timestamp: {:?}", s),
+                    ));
+                }
+                nanos += ((b[idx] - b'0') as i32) * scale;
+                scale /= 10;
+                idx += 1;
+            }
+            if idx == start {
+                return Err(Error::invalid_data(
+                    format!("empty fractional seconds in {:?}", s),
+                ));
+            }
+        }
+        let tz_offset_secs: i64 = if idx < b.len() && (b[idx] == b'Z' || b[idx] == b'z') {
+            idx += 1;
+            0
+        } else if idx + 6 == b.len() && (b[idx] == b'+' || b[idx] == b'-') && b[idx + 3] == b':' {
+            let sign: i64 = if b[idx] == b'+' { 1 } else { -1 };
+            let oh = parse_digits_bytes(&b[idx + 1..idx + 3], s)? as i64;
+            let om = parse_digits_bytes(&b[idx + 4..idx + 6], s)? as i64;
+            if oh > 23 || om > 59 {
+                return Err(Error::invalid_data(
+                    format!("out-of-range timezone offset in RFC 3339 timestamp: {:?}", s),
+                ));
+            }
+            idx += 6;
+            sign * (oh * 3600 + om * 60)
+        } else {
+            return Err(Error::invalid_data(
+                format!("invalid timezone in RFC 3339 timestamp: {:?}", s),
+            ));
+        };
+        if idx != b.len() {
+            return Err(Error::invalid_data(
+                format!("trailing characters in RFC 3339 timestamp: {:?}", s),
+            ));
+        }
+        let days = days_from_civil(year, month, day);
+        let seconds = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+        Timestamp::new(seconds, nanos)
+    }
+
+    /// Converts this timestamp into a `chrono::DateTime<chrono::Utc>`.
+    #[cfg(feature = "chrono")]
+    pub fn to_datetime_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        if self.nanos < 0 {
+            return None;
+        }
+        chrono::DateTime::from_timestamp(self.seconds, self.nanos as u32)
+    }
+
+    /// Creates a `Timestamp` from a `chrono::DateTime<chrono::Utc>`.
+    #[cfg(feature = "chrono")]
+    pub fn from_datetime_utc(dt: chrono::DateTime<chrono::Utc>) -> Timestamp {
+        Timestamp {
+            seconds: dt.timestamp(),
+            nanos: dt.timestamp_subsec_nanos() as i32,
+        }
+    }
+}
+
+impl Message for Timestamp {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::int64::encode(1, &self.seconds, buf);
+        encoding::int32::encode(2, &self.nanos, buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::int64::encoded_len(1, &self.seconds)
+            + encoding::int32::encoded_len(2, &self.nanos)
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::int64::merge(wire_type, &mut self.seconds, buf, ctx),
+            2 => encoding::int32::merge(wire_type, &mut self.nanos, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.seconds = 0;
+        self.nanos = 0;
+    }
+}
+
+/// `google.protobuf.Duration`: a signed span of time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Duration {
+    /// Signed seconds of the span.
+    pub seconds: i64,
+    /// Signed nanoseconds (`-999_999_999..=999_999_999`); must match the sign of `seconds`.
+    pub nanos: i32,
+}
+
+impl Duration {
+    /// Creates a validated `Duration`.
+    pub fn new(seconds: i64, nanos: i32) -> Result<Duration> {
+        if nanos <= -NANOS_PER_SEC || nanos >= NANOS_PER_SEC {
+            return Err(Error::invalid_data(
+                format!(
+                "duration nanos {} out of range",
+                nanos
+            ),
+            ));
+        }
+        if (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) {
+            return Err(Error::invalid_data(
+                "duration seconds and nanos must have the same sign".to_string(),
+            ));
+        }
+        Ok(Duration { seconds, nanos })
+    }
+
+    /// Formats this duration in Proto3 JSON format (for example, `"1.5s"` or `"-0.25s"`).
+    pub fn to_proto_json_string(&self) -> String {
+        let neg = self.seconds < 0 || self.nanos < 0;
+        let abs_secs = self.seconds.unsigned_abs();
+        let abs_nanos = self.nanos.unsigned_abs();
+        let sign = if neg { "-" } else { "" };
+        if abs_nanos == 0 {
+            format!("{}{}s", sign, abs_secs)
+        } else {
+            let mut frac = format!("{:09}", abs_nanos);
+            while frac.ends_with('0') {
+                frac.pop();
+            }
+            format!("{}{}.{}s", sign, abs_secs, frac)
+        }
+    }
+
+    /// Parses a Proto3 JSON duration string (for example, `"3.5s"` or `"-1s"`).
+    pub fn from_proto_json_string(s: &str) -> Result<Duration> {
+        if !s.ends_with('s') || s.len() < 2 {
+            return Err(Error::invalid_data(
+                format!("invalid duration string: {:?}", s),
+            ));
+        }
+        let body = &s[..s.len() - 1];
+        let (neg, rest) = body.strip_prefix('-').map_or((false, body), |r| (true, r));
+        let (sec_str, frac_str) = rest
+            .find('.')
+            .map_or((rest, None), |i| (&rest[..i], Some(&rest[i + 1..])));
+        if sec_str.is_empty() || !sec_str.as_bytes().iter().all(|&c| c >= b'0' && c <= b'9') {
+            return Err(Error::invalid_data(
+                format!("invalid duration seconds: {:?}", s),
+            ));
+        }
+        let secs_u: u64 = match sec_str.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(Error::invalid_data(
+                    format!("duration seconds out of range: {:?}", s),
+                ));
+            }
+        };
+        let seconds: i64 = if neg {
+            if secs_u > (i64::MAX as u64) + 1 {
+                return Err(Error::invalid_data(
+                    format!("duration seconds out of range: {:?}", s),
+                ));
+            }
+            if secs_u == (i64::MAX as u64) + 1 {
+                i64::MIN
+            } else {
+                -(secs_u as i64)
+            }
+        } else {
+            if secs_u > i64::MAX as u64 {
+                return Err(Error::invalid_data(
+                    format!("duration seconds out of range: {:?}", s),
+                ));
+            }
+            secs_u as i64
+        };
+        let mut nanos_u: i32 = 0;
+        if let Some(f) = frac_str {
+            if f.is_empty() || f.len() > 9 {
+                return Err(Error::invalid_data(
+                    format!("invalid duration fraction: {:?}", s),
+                ));
+            }
+            let mut scale = 100_000_000i32;
+            for &ch in f.as_bytes().iter() {
+                if ch < b'0' || ch > b'9' {
+                    return Err(Error::invalid_data(
+                        format!("invalid duration fraction: {:?}", s),
+                    ));
+                }
+                nanos_u += ((ch - b'0') as i32) * scale;
+                scale /= 10;
+            }
+        }
+        let nanos = if neg { -nanos_u } else { nanos_u };
+        Duration::new(seconds, nanos)
+    }
+}
+
+impl Message for Duration {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::int64::encode(1, &self.seconds, buf);
+        encoding::int32::encode(2, &self.nanos, buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::int64::encoded_len(1, &self.seconds)
+            + encoding::int32::encoded_len(2, &self.nanos)
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::int64::merge(wire_type, &mut self.seconds, buf, ctx),
+            2 => encoding::int32::merge(wire_type, &mut self.nanos, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.seconds = 0;
+        self.nanos = 0;
+    }
+}
+
+/// `google.protobuf.Any`: an arbitrary serialized message along with its type URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Any {
+    /// Type identifier URL (for example, `"type.googleapis.com/acme.User"`).
+    pub type_url: String,
+    /// Wire-encoded bytes of the embedded message.
+    pub value: Vec<u8>,
+}
+
+impl Any {
+    /// Packs `msg` into an [`Any`] with the given `type_url`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use protobuf::wkt::{Any, StringValue};
+    ///
+    /// let msg = StringValue {
+    ///     value: "hello".to_string(),
+    /// };
+    /// let any = Any::pack("type.googleapis.com/google.protobuf.StringValue", &msg);
+    /// let back: StringValue = any
+    ///     .unpack("type.googleapis.com/google.protobuf.StringValue")
+    ///     .unwrap();
+    /// assert_eq!(back, msg);
+    /// ```
+    pub fn pack<M: Message>(type_url: &str, msg: &M) -> Any {
+        Any {
+            type_url: type_url.to_string(),
+            value: msg.encode_to_vec(),
+        }
+    }
+
+    /// Unpacks the embedded bytes as `M` after verifying that `type_url` matches
+    /// `expected_type_url`.
+    pub fn unpack<M: Message>(&self, expected_type_url: &str) -> Result<M> {
+        if self.type_url.as_str() != expected_type_url {
+            return Err(Error::invalid_data(
+                format!(
+                "Any type_url mismatch: expected {:?}, got {:?}",
+                expected_type_url, self.type_url
+            ),
+            ));
+        }
+        M::decode(self.value.as_slice())
+    }
+}
+
+impl Message for Any {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::string::encode(1, &self.type_url, buf);
+        encoding::bytes::encode(2, &self.value, buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::string::encoded_len(1, &self.type_url)
+            + encoding::bytes::encoded_len(2, &self.value)
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::string::merge(wire_type, &mut self.type_url, buf, ctx),
+            2 => encoding::bytes::merge(wire_type, &mut self.value, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.type_url.clear();
+        self.value.clear();
+    }
+}
+
+/// `google.protobuf.Empty`: an empty message with no fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Empty {}
+
+impl Message for Empty {
+    fn encode_raw(&self, _buf: &mut Vec<u8>) {}
+
+    fn encoded_len(&self) -> usize {
+        0
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        skip_field(wire_type, tag, buf, ctx)
+    }
+
+    fn clear(&mut self) {}
+}
+
+/// `google.protobuf.FieldMask`: a set of symbolic field paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldMask {
+    /// Field mask paths (for example, `["user.name", "user.email"]`).
+    pub paths: Vec<String>,
+}
+
+impl Message for FieldMask {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::string::encode_repeated(1, self.paths.as_slice(), buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::string::encoded_len_repeated(1, self.paths.as_slice())
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::string::merge_repeated(wire_type, &mut self.paths, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.paths.clear();
+    }
+}
+
+/// `google.protobuf.Struct`: a JSON-like object mapping string keys to [`Value`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Struct {
+    /// Unordered map of dynamically typed values (stored deterministically in a `BTreeMap`).
+    pub fields: BTreeMap<String, Value>,
+}
+
+impl Message for Struct {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::map::encode_btreemap(
+            1,
+            &self.fields,
+            encoding::string::encode,
+            encoding::string::encoded_len,
+            encoding::message::encode,
+            encoding::message::encoded_len,
+            buf,
+        );
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::map::encoded_len_btreemap(
+            1,
+            &self.fields,
+            encoding::string::encoded_len,
+            encoding::message::encoded_len,
+        )
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::map::merge_btreemap(
+                wire_type,
+                &mut self.fields,
+                encoding::string::merge,
+                encoding::message::merge,
+                buf,
+                ctx,
+            ),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.fields.clear();
+    }
+}
+
+/// `google.protobuf.ListValue`: a list of dynamic [`Value`] items.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListValue {
+    /// Elements of the list.
+    pub values: Vec<Value>,
+}
+
+impl Message for ListValue {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        encoding::message::encode_repeated(1, self.values.as_slice(), buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoding::message::encoded_len_repeated(1, self.values.as_slice())
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => encoding::message::merge_repeated(wire_type, &mut self.values, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+}
+
+/// `google.protobuf.Value.kind` oneof variants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValueKind {
+    /// Null value (`tag = 1`).
+    NullValue(i32),
+    /// Double-precision numeric value (`tag = 2`).
+    NumberValue(f64),
+    /// UTF-8 string value (`tag = 3`).
+    StringValue(String),
+    /// Boolean value (`tag = 4`).
+    BoolValue(bool),
+    /// Structured object value (`tag = 5`).
+    StructValue(Struct),
+    /// List value (`tag = 6`).
+    ListValue(ListValue),
+}
+
+/// `google.protobuf.Value`: a dynamically typed JSON-compatible value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Value {
+    /// The active value variant, or `None` if unset.
+    pub kind: Option<ValueKind>,
+}
+
+impl Message for Value {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        if let Some(k) = &self.kind {
+            match k {
+                ValueKind::NullValue(v) => encoding::int32::encode_always(1, v, buf),
+                ValueKind::NumberValue(v) => encoding::double::encode_always(2, v, buf),
+                ValueKind::StringValue(v) => encoding::string::encode_always(3, v, buf),
+                ValueKind::BoolValue(v) => encoding::bool_field::encode_always(4, v, buf),
+                ValueKind::StructValue(v) => encoding::message::encode(5, v, buf),
+                ValueKind::ListValue(v) => encoding::message::encode(6, v, buf),
+            }
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        match &self.kind {
+            Some(ValueKind::NullValue(v)) => encoding::int32::encoded_len_always(1, v),
+            Some(ValueKind::NumberValue(v)) => encoding::double::encoded_len_always(2, v),
+            Some(ValueKind::StringValue(v)) => encoding::string::encoded_len_always(3, v),
+            Some(ValueKind::BoolValue(v)) => encoding::bool_field::encoded_len_always(4, v),
+            Some(ValueKind::StructValue(v)) => encoding::message::encoded_len(5, v),
+            Some(ValueKind::ListValue(v)) => encoding::message::encoded_len(6, v),
+            None => 0,
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        match tag {
+            1 => {
+                let mut v = 0i32;
+                encoding::int32::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::NullValue(v));
+                Ok(())
+            }
+            2 => {
+                let mut v = 0.0f64;
+                encoding::double::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::NumberValue(v));
+                Ok(())
+            }
+            3 => {
+                let mut v = String::new();
+                encoding::string::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::StringValue(v));
+                Ok(())
+            }
+            4 => {
+                let mut v = false;
+                encoding::bool_field::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::BoolValue(v));
+                Ok(())
+            }
+            5 => {
+                let mut v = match self.kind.take() {
+                    Some(ValueKind::StructValue(existing)) => existing,
+                    _ => Struct::default(),
+                };
+                encoding::message::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::StructValue(v));
+                Ok(())
+            }
+            6 => {
+                let mut v = match self.kind.take() {
+                    Some(ValueKind::ListValue(existing)) => existing,
+                    _ => ListValue::default(),
+                };
+                encoding::message::merge(wire_type, &mut v, buf, ctx)?;
+                self.kind = Some(ValueKind::ListValue(v));
+                Ok(())
+            }
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.kind = None;
+    }
+}
+
+// --- Scalar wrapper types ----------------------------------------------------
+
+macro_rules! define_wrapper {
+    ($name:ident, $ty:ty, $mod_name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct $name {
+            /// Wrapped scalar value (`tag = 1`).
+            pub value: $ty,
+        }
+
+        impl Message for $name {
+            fn encode_raw(&self, buf: &mut Vec<u8>) {
+                encoding::$mod_name::encode(1, &self.value, buf);
+            }
+
+            fn encoded_len(&self) -> usize {
+                encoding::$mod_name::encoded_len(1, &self.value)
+            }
+
+            fn merge_field(
+                &mut self,
+                tag: u32,
+                wire_type: WireType,
+                buf: &mut &[u8],
+                ctx: DecodeContext,
+            ) -> Result<()> {
+                match tag {
+                    1 => encoding::$mod_name::merge(wire_type, &mut self.value, buf, ctx),
+                    _ => skip_field(wire_type, tag, buf, ctx),
+                }
+            }
+
+            fn clear(&mut self) {
+                self.value = Default::default();
+            }
+        }
+    };
+}
+
+define_wrapper!(DoubleValue, f64, double, "`google.protobuf.DoubleValue` wrapper message.");
+define_wrapper!(FloatValue, f32, float, "`google.protobuf.FloatValue` wrapper message.");
+define_wrapper!(Int64Value, i64, int64, "`google.protobuf.Int64Value` wrapper message.");
+define_wrapper!(UInt64Value, u64, uint64, "`google.protobuf.UInt64Value` wrapper message.");
+define_wrapper!(Int32Value, i32, int32, "`google.protobuf.Int32Value` wrapper message.");
+define_wrapper!(UInt32Value, u32, uint32, "`google.protobuf.UInt32Value` wrapper message.");
+define_wrapper!(BoolValue, bool, bool_field, "`google.protobuf.BoolValue` wrapper message.");
+define_wrapper!(StringValue, String, string, "`google.protobuf.StringValue` wrapper message.");
+define_wrapper!(BytesValue, Vec<u8>, bytes, "`google.protobuf.BytesValue` wrapper message.");
+
+// --- Civil calendar helpers (Howard Hinnant's algorithm) ---------------------
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = m as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_digits_bytes(bytes: &[u8], full: &str) -> Result<u32> {
+    let mut val = 0u32;
+    for &b in bytes.iter() {
+        if b < b'0' || b > b'9' {
+            return Err(Error::invalid_data(
+                format!("expected ASCII digits in timestamp {:?}", full),
+            ));
+        }
+        val = val * 10 + (b - b'0') as u32;
+    }
+    Ok(val)
+}

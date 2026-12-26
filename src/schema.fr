@@ -1,0 +1,2306 @@
+//! Pure-Fero `.proto` (proto2 & proto3) schema parser, symbol resolver, and
+//! `FileDescriptorSet` model.
+//!
+//! Parses `.proto` source files directly without `protoc`, and can also decode
+//! binary `google.protobuf.FileDescriptorSet` blobs emitted by `protoc
+//! --descriptor_set_out` or `buf build -o`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    option::Option::{self, None, Some},
+    path::Path,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use crate::{
+    error::{Error, Result},
+    wire::{DecodeContext, WireType, decode_key, decode_len_delimited, decode_varint, skip_field},
+};
+
+/// Protocol Buffers schema syntax version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Syntax {
+    /// `syntax = "proto2";`
+    Proto2,
+    /// `syntax = "proto3";`
+    #[default]
+    Proto3,
+}
+
+/// Cardinality label of a Protobuf field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldLabel {
+    /// Singular / optional field.
+    #[default]
+    Optional,
+    /// Proto2 `required` field.
+    Required,
+    /// Repeated field (or map).
+    Repeated,
+}
+
+/// Resolved type of a Protobuf field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldType {
+    /// `double` (`f64`)
+    Double,
+    /// `float` (`f32`)
+    Float,
+    /// `int64` (`i64`)
+    Int64,
+    /// `uint64` (`u64`)
+    UInt64,
+    /// `int32` (`i32`)
+    Int32,
+    /// `fixed64` (`u64`)
+    Fixed64,
+    /// `fixed32` (`u32`)
+    Fixed32,
+    /// `bool`
+    Bool,
+    /// `string`
+    String,
+    /// `bytes`
+    Bytes,
+    /// `uint32` (`u32`)
+    UInt32,
+    /// `sfixed32` (`i32`)
+    SFixed32,
+    /// `sfixed64` (`i64`)
+    SFixed64,
+    /// `sint32` (`i32`)
+    SInt32,
+    /// `sint64` (`i64`)
+    SInt64,
+    /// Embedded message with fully-qualified name (for example, `".acme.User"`).
+    Message(String),
+    /// Enumeration with fully-qualified name (for example, `".acme.Role"`).
+    Enum(String),
+    /// Unresolved named reference prior to symbol resolution.
+    Unresolved(String),
+}
+
+impl FieldType {
+    /// Returns whether this scalar type supports packed repeated wire encoding.
+    pub fn is_packable(&self) -> bool {
+        match self {
+            FieldType::String
+            | FieldType::Bytes
+            | FieldType::Message(_)
+            | FieldType::Unresolved(_) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Descriptor for a single field inside a [`MessageDescriptor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDescriptor {
+    /// Protobuf field name (typically `snake_case`).
+    pub name: String,
+    /// Wire tag number (`1..=536_870_911`).
+    pub number: u32,
+    /// Field cardinality.
+    pub label: FieldLabel,
+    /// Resolved field type.
+    pub field_type: FieldType,
+    /// Index into the parent message's `oneofs`, if part of a `oneof`.
+    pub oneof_index: Option<usize>,
+    /// True if declared with proto3 explicit `optional`.
+    pub proto3_optional: bool,
+    /// Explicit `[packed = true/false]` override if specified.
+    pub packed: Option<bool>,
+    /// Canonical Proto3 JSON field name (camelCase by default).
+    pub json_name: String,
+    /// Optional proto2 `[default = ...]` raw text.
+    pub default_value: Option<String>,
+    /// Leading doc comment extracted from `.proto` source.
+    pub doc: String,
+}
+
+impl FieldDescriptor {
+    /// Returns whether this repeated field should be encoded packed under `syntax`.
+    pub fn is_packed(&self, syntax: Syntax) -> bool {
+        if self.label != FieldLabel::Repeated || !self.field_type.is_packable() {
+            return false;
+        }
+        self.packed.unwrap_or(syntax == Syntax::Proto3)
+    }
+}
+
+/// Descriptor for a `oneof` group inside a [`MessageDescriptor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneofDescriptor {
+    /// Protobuf `oneof` name.
+    pub name: String,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+/// Descriptor for a single enum constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumValueDescriptor {
+    /// Enum value name (for example, `"STATUS_OK"`).
+    pub name: String,
+    /// Wire `i32` discriminant.
+    pub number: i32,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+/// Descriptor for a Protobuf `enum`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDescriptor {
+    /// Unqualified enum name.
+    pub name: String,
+    /// Fully-qualified name starting with `.` (for example, `".acme.Status"`).
+    pub full_name: String,
+    /// Enum variants in declaration order.
+    pub values: Vec<EnumValueDescriptor>,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+impl EnumDescriptor {
+    /// Looks up a variant name by its numeric wire value.
+    pub fn name_of(&self, number: i32) -> Option<&str> {
+        for v in self.values.iter() {
+            if v.number == number {
+                return Some(v.name.as_str());
+            }
+        }
+        None
+    }
+
+    /// Looks up a numeric wire value by its variant name.
+    pub fn number_of(&self, name: &str) -> Option<i32> {
+        for v in self.values.iter() {
+            if v.name.as_str() == name {
+                return Some(v.number);
+            }
+        }
+        None
+    }
+}
+
+/// Descriptor for a Protobuf `message`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageDescriptor {
+    /// Unqualified message name.
+    pub name: String,
+    /// Fully-qualified name starting with `.` (for example, `".acme.User"`).
+    pub full_name: String,
+    /// Declared fields.
+    pub fields: Vec<FieldDescriptor>,
+    /// Declared `oneof` groups.
+    pub oneofs: Vec<OneofDescriptor>,
+    /// Nested message definitions (including synthetic `map_entry` messages).
+    pub nested_messages: Vec<MessageDescriptor>,
+    /// Nested enum definitions.
+    pub nested_enums: Vec<EnumDescriptor>,
+    /// `true` for synthetic `map<K, V>` entry messages.
+    pub is_map_entry: bool,
+    /// Leading doc comment.
+    pub doc: String,
+}
+
+impl MessageDescriptor {
+    /// Finds a field by wire tag number.
+    pub fn field_by_number(&self, number: u32) -> Option<&FieldDescriptor> {
+        for f in self.fields.iter() {
+            if f.number == number {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Finds a field by Protobuf field name or `json_name`.
+    pub fn field_by_name(&self, name: &str) -> Option<&FieldDescriptor> {
+        for f in self.fields.iter() {
+            if f.name.as_str() == name || f.json_name.as_str() == name {
+                return Some(f);
+            }
+        }
+        None
+    }
+}
+
+/// Descriptor for a single `.proto` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDescriptor {
+    /// File name / relative import path (for example, `"acme/user.proto"`).
+    pub name: String,
+    /// Protobuf package name (for example, `"acme.v1"` or `""`).
+    pub package: String,
+    /// Syntax version (`Proto2` or `Proto3`).
+    pub syntax: Syntax,
+    /// Imported `.proto` file paths.
+    pub dependencies: Vec<String>,
+    /// Top-level message definitions.
+    pub messages: Vec<MessageDescriptor>,
+    /// Top-level enum definitions.
+    pub enums: Vec<EnumDescriptor>,
+}
+
+/// A resolved collection of [`FileDescriptor`]s representing a complete schema graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileDescriptorSet {
+    /// Files in the descriptor set.
+    pub files: Vec<FileDescriptor>,
+}
+
+impl FileDescriptorSet {
+    /// Parses a single `.proto` source string and resolves all internal type
+    /// references.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use protobuf::schema::FileDescriptorSet;
+    ///
+    /// let src = r#"
+    /// syntax = "proto3";
+    /// package demo;
+    /// message Hello {
+    ///     string name = 1;
+    ///     repeated int32 scores = 2;
+    /// }
+    /// "#;
+    /// let set = FileDescriptorSet::parse_proto("demo.proto", src).unwrap();
+    /// let msg = set.find_message(".demo.Hello").unwrap();
+    /// assert_eq!(msg.fields.len(), 2);
+    /// assert_eq!(msg.fields[0].name, "name");
+    /// ```
+    pub fn parse_proto(file_name: &str, source: &str) -> Result<FileDescriptorSet> {
+        Self::parse_protos(&[(file_name, source)])
+    }
+
+    /// Parses multiple in-memory `.proto` source strings together, attaches
+    /// any referenced built-in Well-Known Type files, and resolves all
+    /// cross-file type references.
+    pub fn parse_protos(sources: &[(&str, &str)]) -> Result<FileDescriptorSet> {
+        let mut files = Vec::with_capacity(sources.len());
+        for &(file_name, source) in sources.iter() {
+            files.push(parse_proto_file(file_name, source)?);
+        }
+        let mut set = FileDescriptorSet { files };
+        set.attach_referenced_wkts();
+        set.resolve()?;
+        Ok(set)
+    }
+
+    /// Loads `.proto` files from disk (along with any transitively `import`ed
+    /// files found under `include_dirs`) and resolves all type references.
+    ///
+    /// Also returns the list of filesystem paths read so callers (such as
+    /// `build.fr`) can emit `fero:rerun-if-changed=` directives.
+    pub fn from_proto_files(
+        include_dirs: &[&str],
+        proto_files: &[&str],
+    ) -> Result<(FileDescriptorSet, Vec<String>)> {
+        let mut set = FileDescriptorSet { files: Vec::new() };
+        let mut loaded: HashSet<String> = HashSet::new();
+        let mut loaded_paths: Vec<String> = Vec::new();
+        let mut queue: Vec<String> = Vec::new();
+
+        for &pf in proto_files.iter() {
+            queue.push(pf.to_string());
+        }
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let rel = queue[head].clone();
+            head += 1;
+            let norm = normalize_proto_path(rel.as_str());
+
+            // Built-in Google Well-Known Types don't need physical files on disk.
+            if let Some(builtin) = builtin_wkt_file(norm.as_str()) {
+                if !loaded.insert(format!("builtin:{}", norm)) {
+                    continue;
+                }
+                for dep in builtin.dependencies.iter() {
+                    queue.push(dep.clone());
+                }
+                set.files.push(builtin);
+                continue;
+            }
+
+            let resolved_path = resolve_import_path(include_dirs, rel.as_str())?;
+            let dedup_key = fs::canonicalize(resolved_path.as_str()).map_or_else(
+                |_| normalize_proto_path(resolved_path.as_str()),
+                |p| normalize_proto_path(p.to_string_lossy().as_ref()),
+            );
+            if !loaded.insert(dedup_key) {
+                continue;
+            }
+
+            let src = fs::read_to_string(resolved_path.as_str()).map_err(Error::io)?;
+            loaded_paths.push(resolved_path);
+
+            let file = parse_proto_file(norm.as_str(), src.as_str())?;
+            for dep in file.dependencies.iter() {
+                queue.push(dep.clone());
+            }
+            set.files.push(file);
+        }
+
+        set.attach_referenced_wkts();
+        set.resolve()?;
+        Ok((set, loaded_paths))
+    }
+
+    /// Decodes a standard binary `google.protobuf.FileDescriptorSet` blob (as
+    /// produced by `protoc --descriptor_set_out` or `buf build -o`).
+    pub fn from_descriptor_set_bytes(mut buf: &[u8]) -> Result<FileDescriptorSet> {
+        let ctx = DecodeContext::new();
+        let mut files = Vec::new();
+        while !buf.is_empty() {
+            let (tag, wt) = decode_key(&mut buf)?;
+            match tag {
+                1 => {
+                    if wt != WireType::LengthDelimited {
+                        return Err(Error::wire_mismatch("length-delimited", wt.as_u32()));
+                    }
+                    let slice = decode_len_delimited(&mut buf)?;
+                    files.push(decode_file_descriptor_proto(slice, ctx)?);
+                }
+                _ => skip_field(wt, tag, &mut buf, ctx)?,
+            }
+        }
+        let mut set = FileDescriptorSet { files };
+        set.resolve()?;
+        Ok(set)
+    }
+
+    /// Looks up a message descriptor by fully-qualified name (with or without
+    /// a leading `.`, for example `".acme.User"` or `"acme.User"`).
+    pub fn find_message(&self, full_name: &str) -> Option<&MessageDescriptor> {
+        let target = ensure_leading_dot(full_name);
+        for f in self.files.iter() {
+            for m in f.messages.iter() {
+                if let Some(found) = find_message_rec(m, target.as_str()) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Looks up an enum descriptor by fully-qualified name.
+    pub fn find_enum(&self, full_name: &str) -> Option<&EnumDescriptor> {
+        let target = ensure_leading_dot(full_name);
+        for f in self.files.iter() {
+            for e in f.enums.iter() {
+                if e.full_name == target {
+                    return Some(e);
+                }
+            }
+            for m in f.messages.iter() {
+                if let Some(found) = find_enum_rec(m, target.as_str()) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the syntax version of the file that defines `message_full_name`.
+    pub fn syntax_for_message(&self, message_full_name: &str) -> Syntax {
+        let target = ensure_leading_dot(message_full_name);
+        for f in self.files.iter() {
+            for m in f.messages.iter() {
+                if find_message_rec(m, target.as_str()).is_some() {
+                    return f.syntax;
+                }
+            }
+        }
+        Syntax::Proto3
+    }
+
+    /// Resolves all `FieldType::Unresolved` references across all files.
+    pub fn resolve(&mut self) -> Result<()> {
+        // Ensure any referenced built-in WKT descriptors are present in `self.files`.
+        self.attach_referenced_wkts();
+
+        let mut sym_table: HashMap<String, bool> = HashMap::new(); // true = message, false = enum
+        for f in self.files.iter() {
+            for e in f.enums.iter() {
+                sym_table.insert(e.full_name.clone(), false);
+            }
+            for m in f.messages.iter() {
+                collect_symbols(m, &mut sym_table);
+            }
+        }
+        // Register built-in WKT symbols even if not explicitly imported.
+        for wkt_name in [
+            ".google.protobuf.Timestamp",
+            ".google.protobuf.Duration",
+            ".google.protobuf.Any",
+            ".google.protobuf.Empty",
+            ".google.protobuf.FieldMask",
+            ".google.protobuf.Struct",
+            ".google.protobuf.Value",
+            ".google.protobuf.ListValue",
+            ".google.protobuf.DoubleValue",
+            ".google.protobuf.FloatValue",
+            ".google.protobuf.Int64Value",
+            ".google.protobuf.UInt64Value",
+            ".google.protobuf.Int32Value",
+            ".google.protobuf.UInt32Value",
+            ".google.protobuf.BoolValue",
+            ".google.protobuf.StringValue",
+            ".google.protobuf.BytesValue",
+        ]
+        .iter()
+        {
+            sym_table.entry(wkt_name.to_string()).or_insert(true);
+        }
+        sym_table
+            .entry(".google.protobuf.NullValue".to_string())
+            .or_insert(false);
+
+        for f in self.files.iter_mut() {
+            let pkg_prefix = if f.package.is_empty() {
+                String::new()
+            } else {
+                format!(".{}", f.package)
+            };
+            for m in f.messages.iter_mut() {
+                resolve_message_types(m, pkg_prefix.as_str(), &sym_table)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_referenced_wkts(&mut self) {
+        let mut present: HashSet<String> = HashSet::new();
+        let mut needed: Vec<String> = Vec::new();
+        for f in self.files.iter() {
+            present.insert(f.name.clone());
+            for dep in f.dependencies.iter() {
+                if dep.starts_with("google/protobuf/") {
+                    needed.push(dep.clone());
+                }
+            }
+            for m in f.messages.iter() {
+                collect_wkt_refs(m, &mut needed);
+            }
+        }
+        for name in needed.iter() {
+            if present.insert(name.clone()) {
+                if let Some(wkt_file) = builtin_wkt_file(name.as_str()) {
+                    self.files.push(wkt_file);
+                }
+            }
+        }
+    }
+}
+
+fn collect_wkt_refs(m: &MessageDescriptor, out: &mut Vec<String>) {
+    for f in m.fields.iter() {
+        let name = match &f.field_type {
+            FieldType::Unresolved(n) | FieldType::Message(n) | FieldType::Enum(n) => n.as_str(),
+            _ => continue,
+        };
+        let trimmed = name.trim_start_matches('.');
+        let wkt_file = match trimmed {
+            "google.protobuf.Timestamp" => Some("google/protobuf/timestamp.proto"),
+            "google.protobuf.Duration" => Some("google/protobuf/duration.proto"),
+            "google.protobuf.Any" => Some("google/protobuf/any.proto"),
+            "google.protobuf.Empty" => Some("google/protobuf/empty.proto"),
+            "google.protobuf.FieldMask" => Some("google/protobuf/field_mask.proto"),
+            "google.protobuf.Struct"
+            | "google.protobuf.Value"
+            | "google.protobuf.ListValue"
+            | "google.protobuf.NullValue" => Some("google/protobuf/struct.proto"),
+            "google.protobuf.DoubleValue"
+            | "google.protobuf.FloatValue"
+            | "google.protobuf.Int64Value"
+            | "google.protobuf.UInt64Value"
+            | "google.protobuf.Int32Value"
+            | "google.protobuf.UInt32Value"
+            | "google.protobuf.BoolValue"
+            | "google.protobuf.StringValue"
+            | "google.protobuf.BytesValue" => Some("google/protobuf/wrappers.proto"),
+            _ => None,
+        };
+        if let Some(wf) = wkt_file {
+            out.push(wf.to_string());
+        }
+    }
+    for sub in m.nested_messages.iter() {
+        collect_wkt_refs(sub, out);
+    }
+}
+
+fn ensure_leading_dot(name: &str) -> String {
+    if name.starts_with('.') {
+        name.to_string()
+    } else {
+        format!(".{}", name)
+    }
+}
+
+fn find_message_rec<'a>(m: &'a MessageDescriptor, target: &str) -> Option<&'a MessageDescriptor> {
+    if m.full_name.as_str() == target {
+        return Some(m);
+    }
+    for sub in m.nested_messages.iter() {
+        if let Some(found) = find_message_rec(sub, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_enum_rec<'a>(m: &'a MessageDescriptor, target: &str) -> Option<&'a EnumDescriptor> {
+    for e in m.nested_enums.iter() {
+        if e.full_name.as_str() == target {
+            return Some(e);
+        }
+    }
+    for sub in m.nested_messages.iter() {
+        if let Some(found) = find_enum_rec(sub, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_symbols(m: &MessageDescriptor, table: &mut HashMap<String, bool>) {
+    table.insert(m.full_name.clone(), true);
+    for e in m.nested_enums.iter() {
+        table.insert(e.full_name.clone(), false);
+    }
+    for sub in m.nested_messages.iter() {
+        collect_symbols(sub, table);
+    }
+}
+
+fn lookup_type(raw: &str, scope: &str, table: &HashMap<String, bool>) -> Option<(String, bool)> {
+    if raw.starts_with('.') {
+        if let Some(&is_msg) = table.get(raw) {
+            return Some((raw.to_string(), is_msg));
+        }
+        return None;
+    }
+    // Walk enclosing scopes from innermost to root.
+    let mut cur = scope;
+    loop {
+        let candidate = if cur.is_empty() {
+            format!(".{}", raw)
+        } else {
+            format!("{}.{}", cur, raw)
+        };
+        if let Some(&is_msg) = table.get(candidate.as_str()) {
+            return Some((candidate, is_msg));
+        }
+        if cur.is_empty() {
+            break;
+        }
+        match cur.rfind('.') {
+            Some(0) => cur = "",
+            Some(idx) => cur = &cur[..idx],
+            None => cur = "",
+        }
+    }
+    None
+}
+
+fn resolve_message_types(
+    m: &mut MessageDescriptor,
+    _pkg_prefix: &str,
+    table: &HashMap<String, bool>,
+) -> Result<()> {
+    let scope = m.full_name.clone();
+    for f in m.fields.iter_mut() {
+        let unresolved_name = match &f.field_type {
+            FieldType::Unresolved(n) => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(raw) = unresolved_name {
+            match lookup_type(raw.as_str(), scope.as_str(), table) {
+                Some((full, true)) => f.field_type = FieldType::Message(full),
+                Some((full, false)) => f.field_type = FieldType::Enum(full),
+                None => {
+                    return Err(Error::schema(
+                        format!(
+                        "unresolved protobuf type `{}` in message `{}`",
+                        raw, m.full_name
+                    ),
+                    ));
+                }
+            }
+        }
+    }
+    for sub in m.nested_messages.iter_mut() {
+        resolve_message_types(sub, _pkg_prefix, table)?;
+    }
+    Ok(())
+}
+
+fn normalize_proto_path(p: &str) -> String {
+    p.replace("\\", "/")
+}
+
+fn resolve_import_path(include_dirs: &[&str], rel: &str) -> Result<String> {
+    for &dir in include_dirs.iter() {
+        let candidate = format!("{}/{}", dir.trim_end_matches('/'), rel);
+        if Path::new(candidate.as_str()).is_file() {
+            return Ok(candidate);
+        }
+    }
+    if Path::new(rel).is_file() {
+        return Ok(rel.to_string());
+    }
+    Err(Error::schema(
+        format!(
+        "could not locate .proto file `{}` in include directories",
+        rel
+    ),
+    ))
+}
+
+// --- Built-in Well-Known Type descriptors -----------------------------------
+
+fn builtin_wkt_file(name: &str) -> Option<FileDescriptor> {
+    let src = match name {
+        "google/protobuf/timestamp.proto" => {
+            r#"syntax = "proto3"; package google.protobuf; message Timestamp { int64 seconds = 1; int32 nanos = 2; }"#
+        }
+        "google/protobuf/duration.proto" => {
+            r#"syntax = "proto3"; package google.protobuf; message Duration { int64 seconds = 1; int32 nanos = 2; }"#
+        }
+        "google/protobuf/any.proto" => {
+            r#"syntax = "proto3"; package google.protobuf; message Any { string type_url = 1; bytes value = 2; }"#
+        }
+        "google/protobuf/empty.proto" => {
+            r#"syntax = "proto3"; package google.protobuf; message Empty {}"#
+        }
+        "google/protobuf/field_mask.proto" => {
+            r#"syntax = "proto3"; package google.protobuf; message FieldMask { repeated string paths = 1; }"#
+        }
+        "google/protobuf/wrappers.proto" => {
+            r#"syntax = "proto3"; package google.protobuf;
+            message DoubleValue { double value = 1; }
+            message FloatValue { float value = 1; }
+            message Int64Value { int64 value = 1; }
+            message UInt64Value { uint64 value = 1; }
+            message Int32Value { int32 value = 1; }
+            message UInt32Value { uint32 value = 1; }
+            message BoolValue { bool value = 1; }
+            message StringValue { string value = 1; }
+            message BytesValue { bytes value = 1; }"#
+        }
+        "google/protobuf/struct.proto" => {
+            r#"syntax = "proto3"; package google.protobuf;
+            enum NullValue { NULL_VALUE = 0; }
+            message Struct { map<string, Value> fields = 1; }
+            message Value {
+                oneof kind {
+                    NullValue null_value = 1;
+                    double number_value = 2;
+                    string string_value = 3;
+                    bool bool_value = 4;
+                    Struct struct_value = 5;
+                    ListValue list_value = 6;
+                }
+            }
+            message ListValue { repeated Value values = 1; }"#
+        }
+        _ => return None,
+    };
+    parse_proto_file(name, src).ok()
+}
+
+// --- Pure-Fero .proto lexer & recursive-descent parser -----------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum TokKind {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(String),
+    Sym(char),
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    kind: TokKind,
+    line: usize,
+    doc: String,
+}
+
+fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut pending_doc = String::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Whitespace
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            // Blank line breaks doc comment attachment.
+            if i < bytes.len()
+                && (bytes[i] == b'\n'
+                    || (bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n'))
+            {
+                pending_doc.clear();
+            }
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let text = &src[start..i];
+            let trimmed = text.trim_start_matches('/').trim();
+            if !pending_doc.is_empty() {
+                pending_doc.push('\n');
+            }
+            pending_doc.push_str(trimmed);
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let start = i;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    let text = src[start..i].trim();
+                    if !text.is_empty() {
+                        if !pending_doc.is_empty() {
+                            pending_doc.push('\n');
+                        }
+                        pending_doc.push_str(text);
+                    }
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(Error::schema(
+                    format!(
+                    "unterminated block comment at line {}",
+                    line
+                ),
+                ));
+            }
+            continue;
+        }
+
+        let doc = std::mem::take(&mut pending_doc);
+
+        // String literal (single or double quoted)
+        if b == b'"' || b == b'\'' {
+            let quote_ch = b;
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\n' {
+                    return Err(Error::schema(
+                        format!(
+                        "unterminated string literal at line {}",
+                        line
+                    ),
+                    ));
+                }
+                if c == quote_ch {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => {
+                            s.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            s.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            s.push('\t');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            s.push('\\');
+                            i += 1;
+                        }
+                        b'"' => {
+                            s.push('"');
+                            i += 1;
+                        }
+                        b'\'' => {
+                            s.push('\'');
+                            i += 1;
+                        }
+                        b'a' => {
+                            s.push('\x07');
+                            i += 1;
+                        }
+                        b'b' => {
+                            s.push('\x08');
+                            i += 1;
+                        }
+                        b'f' => {
+                            s.push('\x0c');
+                            i += 1;
+                        }
+                        b'v' => {
+                            s.push('\x0b');
+                            i += 1;
+                        }
+                        b'?' => {
+                            s.push('?');
+                            i += 1;
+                        }
+                        b'x' | b'X' if i + 2 < bytes.len() => {
+                            if let Ok(v) = u8::from_str_radix(&src[i + 1..i + 3], 16) {
+                                s.push(v as char);
+                                i += 3;
+                            } else {
+                                s.push(bytes[i] as char);
+                                i += 1;
+                            }
+                        }
+                        b'0'..=b'7' => {
+                            let mut val = (bytes[i] - b'0') as u32;
+                            i += 1;
+                            for _ in 0..2 {
+                                if i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'7' {
+                                    val = val * 8 + (bytes[i] - b'0') as u32;
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(ch) = char::from_u32(val) {
+                                s.push(ch);
+                            }
+                        }
+                        other => {
+                            s.push(other as char);
+                            i += 1;
+                        }
+                    }
+                } else {
+                    let ch_start = i;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
+                        i += 1;
+                    }
+                    s.push_str(&src[ch_start..i]);
+                }
+            }
+            if !closed {
+                return Err(Error::schema(
+                    format!(
+                    "unterminated string literal at line {}",
+                    line
+                ),
+                ));
+            }
+            // Merge adjacent string literals per proto spec.
+            if let Some(last) = tokens.last_mut() {
+                if let TokKind::Str(prev) = &mut last.kind {
+                    prev.push_str(s.as_str());
+                    continue;
+                }
+            }
+            tokens.push(Token {
+                kind: TokKind::Str(s),
+                line,
+                doc,
+            });
+            continue;
+        }
+
+        // Number (decimal, hex, optional leading '-')
+        if (b >= b'0' && b <= b'9')
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] >= b'0' && bytes[i + 1] <= b'9')
+        {
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            let mut is_float = false;
+            if i + 1 < bytes.len()
+                && bytes[i] == b'0'
+                && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+            {
+                i += 2;
+                while i < bytes.len()
+                    && ((bytes[i] >= b'0' && bytes[i] <= b'9')
+                        || (bytes[i] >= b'a' && bytes[i] <= b'f')
+                        || (bytes[i] >= b'A' && bytes[i] <= b'F'))
+                {
+                    i += 1;
+                }
+                let raw = &src[start..i];
+                let neg = raw.starts_with('-');
+                let hex_part = if neg { &raw[3..] } else { &raw[2..] };
+                let parsed = match i64::from_str_radix(hex_part, 16) {
+                    Ok(v) => {
+                        if neg {
+                            -v
+                        } else {
+                            v
+                        }
+                    }
+                    Err(_) => {
+                        return Err(Error::schema(
+                            format!(
+                            "invalid hex integer `{}` at line {}",
+                            raw, line
+                        ),
+                        ));
+                    }
+                };
+                tokens.push(Token {
+                    kind: TokKind::Int(parsed),
+                    line,
+                    doc,
+                });
+                continue;
+            }
+            while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                is_float = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                is_float = true;
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                    i += 1;
+                }
+            }
+            let raw = &src[start..i];
+            if is_float {
+                tokens.push(Token {
+                    kind: TokKind::Float(raw.to_string()),
+                    line,
+                    doc,
+                });
+            } else {
+                let neg = raw.starts_with('-');
+                let digits = if neg { &raw[1..] } else { raw };
+                let parsed = if digits.len() > 1 && digits.starts_with('0') {
+                    let Ok(v) = i64::from_str_radix(&digits[1..], 8) else {
+                        return Err(Error::schema(
+                            format!("invalid octal integer `{}` at line {}", raw, line),
+                        ));
+                    };
+                    if neg { -v } else { v }
+                } else {
+                    let Ok(v) = raw.parse::<i64>() else {
+                        return Err(Error::schema(
+                            format!("invalid integer `{}` at line {}", raw, line),
+                        ));
+                    };
+                    v
+                };
+                tokens.push(Token {
+                    kind: TokKind::Int(parsed),
+                    line,
+                    doc,
+                });
+            }
+            continue;
+        }
+
+        // Identifier
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && ((bytes[i] >= b'a' && bytes[i] <= b'z')
+                    || (bytes[i] >= b'A' && bytes[i] <= b'Z')
+                    || (bytes[i] >= b'0' && bytes[i] <= b'9')
+                    || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            tokens.push(Token {
+                kind: TokKind::Ident(src[start..i].to_string()),
+                line,
+                doc,
+            });
+            continue;
+        }
+
+        // Punctuation symbols
+        let ch = b as char;
+        i += 1;
+        tokens.push(Token {
+            kind: TokKind::Sym(ch),
+            line,
+            doc,
+        });
+    }
+
+    tokens.push(Token {
+        kind: TokKind::Eof,
+        line,
+        doc: String::new(),
+    });
+    Ok(tokens)
+}
+
+struct ProtoParser {
+    tokens: Vec<Token>,
+    pos: usize,
+    file_name: String,
+}
+
+impl ProtoParser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.tokens[self.pos].clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn err(&self, msg: String) -> Error {
+        Error::schema(format!("{}:{}: {}", self.file_name, self.peek().line, msg))
+    }
+
+    fn eat_sym(&mut self, ch: char) -> bool {
+        if self.peek().kind == TokKind::Sym(ch) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, ch: char) -> Result<()> {
+        if self.eat_sym(ch) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{}`", ch)))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Ident(s) => Ok(s),
+            _ => Err(Error::schema(
+                format!(
+                "{}:{}: expected identifier",
+                self.file_name, tok.line
+            ),
+            )),
+        }
+    }
+
+    fn expect_str(&mut self) -> Result<String> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Str(s) => Ok(s),
+            _ => Err(Error::schema(
+                format!(
+                "{}:{}: expected string literal",
+                self.file_name, tok.line
+            ),
+            )),
+        }
+    }
+
+    fn expect_int(&mut self) -> Result<i64> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Int(n) => Ok(n),
+            _ => Err(Error::schema(
+                format!(
+                "{}:{}: expected integer literal",
+                self.file_name, tok.line
+            ),
+            )),
+        }
+    }
+
+    fn peek_ident(&self) -> Option<&str> {
+        match &self.peek().kind {
+            TokKind::Ident(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn parse_qualified_name(&mut self) -> Result<String> {
+        let mut out = String::new();
+        if self.eat_sym('.') {
+            out.push('.');
+        }
+        out.push_str(self.expect_ident()?.as_str());
+        while self.eat_sym('.') {
+            out.push('.');
+            out.push_str(self.expect_ident()?.as_str());
+        }
+        Ok(out)
+    }
+
+    fn skip_braced_block(&mut self) -> Result<()> {
+        self.expect_sym('{')?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            let tok = self.bump();
+            match tok.kind {
+                TokKind::Sym('{') => depth += 1,
+                TokKind::Sym('}') => depth -= 1,
+                TokKind::Eof => {
+                    return Err(Error::schema(
+                        format!(
+                        "{}:{}: unexpected EOF inside block",
+                        self.file_name, tok.line
+                    ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_option_statement(&mut self) -> Result<()> {
+        // Already consumed `option`. Skip until matching `;`.
+        let mut brace_depth = 0usize;
+        loop {
+            let tok = self.bump();
+            match tok.kind {
+                TokKind::Sym('{') => brace_depth += 1,
+                TokKind::Sym('}') => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    }
+                }
+                TokKind::Sym(';') if brace_depth == 0 => return Ok(()),
+                TokKind::Eof => {
+                    return Err(Error::schema(
+                        format!(
+                        "{}:{}: unexpected EOF in option statement",
+                        self.file_name, tok.line
+                    ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn skip_until_semi(&mut self) -> Result<()> {
+        loop {
+            let tok = self.bump();
+            match tok.kind {
+                TokKind::Sym(';') => return Ok(()),
+                TokKind::Eof => {
+                    return Err(Error::schema(
+                        format!(
+                        "{}:{}: unexpected EOF, expected `;`",
+                        self.file_name, tok.line
+                    ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_option_value_text(&mut self) -> Result<String> {
+        if self.peek().kind == TokKind::Sym('{') {
+            self.skip_braced_block()?;
+            return Ok("{...}".to_string());
+        }
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Ident(s) => Ok(s),
+            TokKind::Str(s) => Ok(s),
+            TokKind::Int(n) => Ok(n.to_string()),
+            TokKind::Float(s) => Ok(s),
+            TokKind::Sym('-') => {
+                let next = self.parse_option_value_text()?;
+                Ok(format!("-{}", next))
+            }
+            _ => Err(Error::schema(
+                format!(
+                "{}:{}: expected option value",
+                self.file_name, tok.line
+            ),
+            )),
+        }
+    }
+
+    fn parse_field_options(
+        &mut self,
+        packed: &mut Option<bool>,
+        json_name: &mut Option<String>,
+        default_val: &mut Option<String>,
+    ) -> Result<()> {
+        if !self.eat_sym('[') {
+            return Ok(());
+        }
+        loop {
+            // Option key may be `(custom.opt).sub` or plain `packed`.
+            let key = if self.eat_sym('(') {
+                let k = self.parse_qualified_name()?;
+                self.expect_sym(')')?;
+                let mut full = format!("({})", k);
+                while self.eat_sym('.') {
+                    full.push('.');
+                    full.push_str(self.expect_ident()?.as_str());
+                }
+                full
+            } else {
+                self.parse_qualified_name()?
+            };
+            self.expect_sym('=')?;
+            let val = self.parse_option_value_text()?;
+            match key.as_str() {
+                "packed" => {
+                    if val == "true" {
+                        *packed = Some(true);
+                    } else if val == "false" {
+                        *packed = Some(false);
+                    }
+                }
+                "json_name" => *json_name = Some(val),
+                "default" => *default_val = Some(val),
+                _ => {}
+            }
+            if !self.eat_sym(',') {
+                break;
+            }
+        }
+        self.expect_sym(']')?;
+        Ok(())
+    }
+
+    fn parse_type(&mut self) -> Result<FieldType> {
+        let name = self.parse_qualified_name()?;
+        Ok(match name.as_str() {
+            "double" => FieldType::Double,
+            "float" => FieldType::Float,
+            "int64" => FieldType::Int64,
+            "uint64" => FieldType::UInt64,
+            "int32" => FieldType::Int32,
+            "fixed64" => FieldType::Fixed64,
+            "fixed32" => FieldType::Fixed32,
+            "bool" => FieldType::Bool,
+            "string" => FieldType::String,
+            "bytes" => FieldType::Bytes,
+            "uint32" => FieldType::UInt32,
+            "sfixed32" => FieldType::SFixed32,
+            "sfixed64" => FieldType::SFixed64,
+            "sint32" => FieldType::SInt32,
+            "sint64" => FieldType::SInt64,
+            _ => FieldType::Unresolved(name),
+        })
+    }
+
+    fn peek_at(&self, offset: usize) -> &Token {
+        let idx = self.pos + offset;
+        if idx < self.tokens.len() {
+            &self.tokens[idx]
+        } else {
+            &self.tokens[self.tokens.len() - 1]
+        }
+    }
+
+    fn expect_field_number(&mut self, seen: &mut HashSet<u32>) -> Result<u32> {
+        let n = self.expect_int()?;
+        if n < 1 || n > 536_870_911 || (n >= 19_000 && n <= 19_999) {
+            return Err(self.err(format!("invalid protobuf field number {}", n)));
+        }
+        let tag = n as u32;
+        if !seen.insert(tag) {
+            return Err(self.err(format!("duplicate protobuf field number {}", tag)));
+        }
+        Ok(tag)
+    }
+
+    fn expect_signed_int(&mut self) -> Result<i64> {
+        if self.eat_sym('-') {
+            let n = self.expect_int()?;
+            Ok(-n)
+        } else {
+            self.expect_int()
+        }
+    }
+
+    fn parse_enum(&mut self, prefix: &str, doc: String) -> Result<EnumDescriptor> {
+        let name = self.expect_ident()?;
+        let full_name = if prefix.is_empty() {
+            format!(".{}", name)
+        } else {
+            format!("{}.{}", prefix, name)
+        };
+        self.expect_sym('{')?;
+        let mut values = Vec::new();
+        while !self.eat_sym('}') {
+            if self.eat_sym(';') {
+                continue;
+            }
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err("unexpected EOF inside enum".to_string()));
+            }
+            let vdoc = self.peek().doc.clone();
+            let next_is_eq = self.peek_at(1).kind == TokKind::Sym('=');
+            match self.peek_ident() {
+                Some("option") if !next_is_eq => {
+                    self.bump();
+                    self.skip_option_statement()?;
+                }
+                Some("reserved") if !next_is_eq => {
+                    self.bump();
+                    self.skip_until_semi()?;
+                }
+                _ => {
+                    let vname = self.expect_ident()?;
+                    self.expect_sym('=')?;
+                    let vnum = self.expect_signed_int()?;
+                    if vnum < i32::MIN as i64 || vnum > i32::MAX as i64 {
+                        return Err(self.err(format!("enum value {} out of i32 range", vnum)));
+                    }
+                    let mut p = None;
+                    let mut jn = None;
+                    let mut dv = None;
+                    self.parse_field_options(&mut p, &mut jn, &mut dv)?;
+                    self.expect_sym(';')?;
+                    values.push(EnumValueDescriptor {
+                        name: vname,
+                        number: vnum as i32,
+                        doc: vdoc,
+                    });
+                }
+            }
+        }
+        Ok(EnumDescriptor {
+            name,
+            full_name,
+            values,
+            doc,
+        })
+    }
+
+    fn parse_message(
+        &mut self,
+        prefix: &str,
+        syntax: Syntax,
+        doc: String,
+    ) -> Result<MessageDescriptor> {
+        self.parse_message_depth(prefix, syntax, doc, 0)
+    }
+
+    fn parse_message_depth(
+        &mut self,
+        prefix: &str,
+        syntax: Syntax,
+        doc: String,
+        depth: usize,
+    ) -> Result<MessageDescriptor> {
+        if depth > 128 {
+            return Err(self.err("maximum message nesting depth exceeded".to_string()));
+        }
+        let name = self.expect_ident()?;
+        let full_name = if prefix.is_empty() {
+            format!(".{}", name)
+        } else {
+            format!("{}.{}", prefix, name)
+        };
+        self.expect_sym('{')?;
+
+        let mut fields = Vec::new();
+        let mut oneofs = Vec::new();
+        let mut nested_messages = Vec::new();
+        let mut nested_enums = Vec::new();
+        let mut seen_tags: HashSet<u32> = HashSet::new();
+        let mut reserved_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut reserved_names: HashSet<String> = HashSet::new();
+
+        while !self.eat_sym('}') {
+            if self.eat_sym(';') {
+                continue;
+            }
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err("unexpected EOF inside message".to_string()));
+            }
+            let item_doc = self.peek().doc.clone();
+            let t1 = &self.peek_at(1).kind;
+            let t2 = &self.peek_at(2).kind;
+            let is_nested_block = matches!(t1, TokKind::Ident(_)) && *t2 == TokKind::Sym('{');
+            let is_option_stmt = *t1 == TokKind::Sym('(')
+                || (matches!(t1, TokKind::Ident(_))
+                    && (*t2 == TokKind::Sym('=') || *t2 == TokKind::Sym('.')));
+            let is_reserved_stmt = matches!(t1, TokKind::Int(_) | TokKind::Str(_));
+            let is_extensions_stmt = matches!(t1, TokKind::Int(_));
+            let is_map_stmt = *t1 == TokKind::Sym('<');
+            let is_extend_stmt =
+                matches!(t1, TokKind::Ident(_) | TokKind::Sym('.')) && *t2 != TokKind::Sym('=');
+
+            match self.peek_ident() {
+                Some("message") if is_nested_block => {
+                    self.bump();
+                    nested_messages.push(self.parse_message_depth(
+                        full_name.as_str(),
+                        syntax,
+                        item_doc,
+                        depth + 1,
+                    )?);
+                }
+                Some("enum") if is_nested_block => {
+                    self.bump();
+                    nested_enums.push(self.parse_enum(full_name.as_str(), item_doc)?);
+                }
+                Some("option") if is_option_stmt => {
+                    self.bump();
+                    self.skip_option_statement()?;
+                }
+                Some("reserved") if is_reserved_stmt => {
+                    self.bump();
+                    self.parse_reserved(&mut reserved_ranges, &mut reserved_names)?;
+                }
+                Some("extensions") if is_extensions_stmt => {
+                    self.bump();
+                    self.skip_until_semi()?;
+                }
+                Some("extend") if is_extend_stmt => {
+                    self.bump();
+                    let _ = self.parse_qualified_name()?;
+                    self.skip_braced_block()?;
+                }
+                Some("oneof") if is_nested_block => {
+                    self.bump();
+                    let oneof_name = self.expect_ident()?;
+                    let oneof_idx = oneofs.len();
+                    oneofs.push(OneofDescriptor {
+                        name: oneof_name,
+                        doc: item_doc,
+                    });
+                    self.expect_sym('{')?;
+                    while !self.eat_sym('}') {
+                        if self.eat_sym(';') {
+                            continue;
+                        }
+                        let fdoc = self.peek().doc.clone();
+                        let ot1 = &self.peek_at(1).kind;
+                        let ot2 = &self.peek_at(2).kind;
+                        let o_is_opt = *ot1 == TokKind::Sym('(')
+                            || (matches!(ot1, TokKind::Ident(_))
+                                && (*ot2 == TokKind::Sym('=') || *ot2 == TokKind::Sym('.')));
+                        if self.peek_ident() == Some("option") && o_is_opt {
+                            self.bump();
+                            self.skip_option_statement()?;
+                            continue;
+                        }
+                        let ftype = self.parse_type()?;
+                        let fname = self.expect_ident()?;
+                        self.expect_sym('=')?;
+                        let fnum = self.expect_field_number(&mut seen_tags)?;
+                        let mut packed = None;
+                        let mut jn = None;
+                        let mut dv = None;
+                        self.parse_field_options(&mut packed, &mut jn, &mut dv)?;
+                        self.expect_sym(';')?;
+                        let json_name = match jn {
+                            Some(s) => s,
+                            None => snake_to_camel(fname.as_str()),
+                        };
+                        fields.push(FieldDescriptor {
+                            name: fname,
+                            number: fnum,
+                            label: FieldLabel::Optional,
+                            field_type: ftype,
+                            oneof_index: Some(oneof_idx),
+                            proto3_optional: false,
+                            packed,
+                            json_name,
+                            default_value: dv,
+                            doc: fdoc,
+                        });
+                    }
+                }
+                Some("map") if is_map_stmt => {
+                    self.bump();
+                    self.expect_sym('<')?;
+                    let ktype = self.parse_type()?;
+                    self.expect_sym(',')?;
+                    let vtype = self.parse_type()?;
+                    self.expect_sym('>')?;
+                    let fname = self.expect_ident()?;
+                    self.expect_sym('=')?;
+                    let fnum = self.expect_field_number(&mut seen_tags)?;
+                    let mut packed = None;
+                    let mut jn = None;
+                    let mut dv = None;
+                    self.parse_field_options(&mut packed, &mut jn, &mut dv)?;
+                    self.expect_sym(';')?;
+                    let entry_name = format!("{}Entry", snake_to_pascal(fname.as_str()));
+                    let entry_full = format!("{}.{}", full_name, entry_name);
+                    nested_messages.push(MessageDescriptor {
+                        name: entry_name,
+                        full_name: entry_full.clone(),
+                        fields: vec![
+                            FieldDescriptor {
+                                name: "key".to_string(),
+                                number: 1,
+                                label: FieldLabel::Optional,
+                                field_type: ktype,
+                                oneof_index: None,
+                                proto3_optional: false,
+                                packed: None,
+                                json_name: "key".to_string(),
+                                default_value: None,
+                                doc: String::new(),
+                            },
+                            FieldDescriptor {
+                                name: "value".to_string(),
+                                number: 2,
+                                label: FieldLabel::Optional,
+                                field_type: vtype,
+                                oneof_index: None,
+                                proto3_optional: false,
+                                packed: None,
+                                json_name: "value".to_string(),
+                                default_value: None,
+                                doc: String::new(),
+                            },
+                        ],
+                        oneofs: Vec::new(),
+                        nested_messages: Vec::new(),
+                        nested_enums: Vec::new(),
+                        is_map_entry: true,
+                        doc: String::new(),
+                    });
+                    let json_name = match jn {
+                        Some(s) => s,
+                        None => snake_to_camel(fname.as_str()),
+                    };
+                    fields.push(FieldDescriptor {
+                        name: fname,
+                        number: fnum,
+                        label: FieldLabel::Repeated,
+                        field_type: FieldType::Message(entry_full),
+                        oneof_index: None,
+                        proto3_optional: false,
+                        packed: None,
+                        json_name,
+                        default_value: None,
+                        doc: item_doc,
+                    });
+                }
+                _ => {
+                    let mut label = FieldLabel::Optional;
+                    let mut proto3_optional = false;
+                    let has_label = matches!(
+                        self.peek_ident(),
+                        Some("optional") | Some("required") | Some("repeated")
+                    ) && *t2 != TokKind::Sym('=');
+                    if has_label {
+                        match self.peek_ident() {
+                            Some("optional") => {
+                                self.bump();
+                                label = FieldLabel::Optional;
+                                if syntax == Syntax::Proto3 {
+                                    proto3_optional = true;
+                                }
+                            }
+                            Some("required") => {
+                                self.bump();
+                                label = FieldLabel::Required;
+                            }
+                            Some("repeated") => {
+                                self.bump();
+                                label = FieldLabel::Repeated;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ftype = self.parse_type()?;
+                    let fname = self.expect_ident()?;
+                    self.expect_sym('=')?;
+                    let fnum = self.expect_field_number(&mut seen_tags)?;
+                    let mut packed = None;
+                    let mut jn = None;
+                    let mut dv = None;
+                    self.parse_field_options(&mut packed, &mut jn, &mut dv)?;
+                    self.expect_sym(';')?;
+                    let json_name = match jn {
+                        Some(s) => s,
+                        None => snake_to_camel(fname.as_str()),
+                    };
+                    fields.push(FieldDescriptor {
+                        name: fname,
+                        number: fnum,
+                        label,
+                        field_type: ftype,
+                        oneof_index: None,
+                        proto3_optional,
+                        packed,
+                        json_name,
+                        default_value: dv,
+                        doc: item_doc,
+                    });
+                }
+            }
+        }
+
+        for f in fields.iter() {
+            if reserved_names.contains(f.name.as_str()) {
+                return Err(self.err(
+                    format!(
+                    "field `{}` in `{}` uses a reserved field name",
+                    f.name, full_name
+                ),
+                ));
+            }
+            for &(lo, hi) in reserved_ranges.iter() {
+                if f.number >= lo && f.number <= hi {
+                    return Err(self.err(
+                        format!(
+                        "field `{}` tag {} in `{}` falls in reserved range {}..={}",
+                        f.name, f.number, full_name, lo, hi
+                    ),
+                    ));
+                }
+            }
+        }
+
+        Ok(MessageDescriptor {
+            name,
+            full_name,
+            fields,
+            oneofs,
+            nested_messages,
+            nested_enums,
+            is_map_entry: false,
+            doc,
+        })
+    }
+
+    fn parse_reserved(
+        &mut self,
+        ranges: &mut Vec<(u32, u32)>,
+        names: &mut HashSet<String>,
+    ) -> Result<()> {
+        if matches!(self.peek().kind, TokKind::Str(_)) {
+            loop {
+                let name = self.expect_str()?;
+                names.insert(name);
+                if !self.eat_sym(',') {
+                    break;
+                }
+            }
+            self.expect_sym(';')?;
+            return Ok(());
+        }
+        loop {
+            let start = self.expect_int()?;
+            if start < 1 || start > 536_870_911 {
+                return Err(self.err(format!("invalid reserved tag {}", start)));
+            }
+            let end = if self.peek_ident() == Some("to") {
+                self.bump();
+                if self.peek_ident() == Some("max") {
+                    self.bump();
+                    536_870_911i64
+                } else {
+                    let e = self.expect_int()?;
+                    if e < start || e > 536_870_911 {
+                        return Err(
+                            self.err(format!("invalid reserved tag range {} to {}", start, e))
+                        );
+                    }
+                    e
+                }
+            } else {
+                start
+            };
+            ranges.push((start as u32, end as u32));
+            if !self.eat_sym(',') {
+                break;
+            }
+        }
+        self.expect_sym(';')?;
+        Ok(())
+    }
+}
+
+fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
+    let tokens = tokenize_proto(src)?;
+    let mut p = ProtoParser {
+        tokens,
+        pos: 0,
+        file_name: file_name.to_string(),
+    };
+    let mut syntax = Syntax::Proto2;
+    let mut package = String::new();
+    let mut dependencies = Vec::new();
+    let mut messages = Vec::new();
+    let mut enums = Vec::new();
+
+    while p.peek().kind != TokKind::Eof {
+        if p.eat_sym(';') {
+            continue;
+        }
+        let doc = p.peek().doc.clone();
+        match p.peek_ident() {
+            Some("syntax") => {
+                p.bump();
+                p.expect_sym('=')?;
+                let s = p.expect_str()?;
+                p.expect_sym(';')?;
+                syntax = match s.as_str() {
+                    "proto3" => Syntax::Proto3,
+                    "proto2" => Syntax::Proto2,
+                    other => {
+                        return Err(Error::schema(
+                            format!(
+                            "{}: unsupported proto syntax `{}`",
+                            file_name, other
+                        ),
+                        ));
+                    }
+                };
+            }
+            Some("edition") => {
+                p.bump();
+                p.expect_sym('=')?;
+                let _ = p.expect_str()?;
+                p.expect_sym(';')?;
+                syntax = Syntax::Proto3;
+            }
+            Some("package") => {
+                p.bump();
+                package = p.parse_qualified_name()?;
+                p.expect_sym(';')?;
+            }
+            Some("import") => {
+                p.bump();
+                if p.peek_ident() == Some("public") || p.peek_ident() == Some("weak") {
+                    p.bump();
+                }
+                let dep = p.expect_str()?;
+                p.expect_sym(';')?;
+                dependencies.push(dep);
+            }
+            Some("option") => {
+                p.bump();
+                p.skip_option_statement()?;
+            }
+            Some("message") => {
+                p.bump();
+                let prefix = if package.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{}", package)
+                };
+                messages.push(p.parse_message(prefix.as_str(), syntax, doc)?);
+            }
+            Some("enum") => {
+                p.bump();
+                let prefix = if package.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{}", package)
+                };
+                enums.push(p.parse_enum(prefix.as_str(), doc)?);
+            }
+            Some("service") => {
+                p.bump();
+                let _ = p.expect_ident()?;
+                p.skip_braced_block()?;
+            }
+            Some("extend") => {
+                p.bump();
+                let _ = p.parse_qualified_name()?;
+                p.skip_braced_block()?;
+            }
+            other => {
+                return Err(p.err(format!("unexpected top-level token `{:?}`", other)));
+            }
+        }
+    }
+
+    Ok(FileDescriptor {
+        name: file_name.to_string(),
+        package,
+        syntax,
+        dependencies,
+        messages,
+        enums,
+    })
+}
+
+// --- Binary FileDescriptorProto decoder (for protoc/buf compatibility) -------
+
+fn decode_str(buf: &mut &[u8]) -> Result<String> {
+    let bytes = decode_len_delimited(buf)?;
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Err(Error::invalid_utf8()),
+    }
+}
+
+fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<FileDescriptor> {
+    let mut name = String::new();
+    let mut package = String::new();
+    let mut syntax = Syntax::Proto2;
+    let mut dependencies = Vec::new();
+    let mut raw_messages: Vec<Vec<u8>> = Vec::new();
+    let mut raw_enums: Vec<Vec<u8>> = Vec::new();
+
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => name = decode_str(&mut buf)?,
+            2 => package = decode_str(&mut buf)?,
+            3 => dependencies.push(decode_str(&mut buf)?),
+            4 => raw_messages.push(decode_len_delimited(&mut buf)?.to_vec()),
+            5 => raw_enums.push(decode_len_delimited(&mut buf)?.to_vec()),
+            12 => {
+                let s = decode_str(&mut buf)?;
+                if s == "proto3" {
+                    syntax = Syntax::Proto3;
+                }
+            }
+            _ => skip_field(wt, tag, &mut buf, ctx)?,
+        }
+    }
+
+    let prefix = if package.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", package)
+    };
+    let mut messages = Vec::new();
+    for mbytes in raw_messages.iter() {
+        messages.push(decode_descriptor_proto(
+            mbytes.as_slice(),
+            prefix.as_str(),
+            ctx,
+        )?);
+    }
+    let mut enums = Vec::new();
+    for ebytes in raw_enums.iter() {
+        enums.push(decode_enum_descriptor_proto(
+            ebytes.as_slice(),
+            prefix.as_str(),
+            ctx,
+        )?);
+    }
+
+    Ok(FileDescriptor {
+        name,
+        package,
+        syntax,
+        dependencies,
+        messages,
+        enums,
+    })
+}
+
+fn expect_wt(expected: WireType, got: WireType) -> Result<()> {
+    if got != expected {
+        return Err(Error::wire_mismatch("expected wire type", got.as_u32()));
+    }
+    Ok(())
+}
+
+fn decode_descriptor_proto(
+    mut buf: &[u8],
+    prefix: &str,
+    ctx: DecodeContext,
+) -> Result<MessageDescriptor> {
+    let inner_ctx = ctx.enter()?;
+    let mut name = String::new();
+    let mut fields: Vec<(FieldDescriptor, Option<usize>)> = Vec::new();
+    let mut raw_oneofs = Vec::new();
+    let mut raw_nested_msgs: Vec<Vec<u8>> = Vec::new();
+    let mut raw_nested_enums: Vec<Vec<u8>> = Vec::new();
+    let mut is_map_entry = false;
+
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
+            2 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                let s = decode_len_delimited(&mut buf)?;
+                fields.push(decode_field_descriptor_proto(s, inner_ctx)?);
+            }
+            3 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                raw_nested_msgs.push(decode_len_delimited(&mut buf)?.to_vec());
+            }
+            4 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                raw_nested_enums.push(decode_len_delimited(&mut buf)?.to_vec());
+            }
+            7 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                // MessageOptions: tag 7 = map_entry (bool)
+                let mut opts = decode_len_delimited(&mut buf)?;
+                while !opts.is_empty() {
+                    let (otag, owt) = decode_key(&mut opts)?;
+                    if otag == 7 && owt == WireType::Varint {
+                        is_map_entry = decode_varint(&mut opts)? != 0;
+                    } else {
+                        skip_field(owt, otag, &mut opts, inner_ctx)?;
+                    }
+                }
+            }
+            8 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                let mut ob = decode_len_delimited(&mut buf)?;
+                let mut oname = String::new();
+                while !ob.is_empty() {
+                    let (otag, owt) = decode_key(&mut ob)?;
+                    if otag == 1 {
+                        expect_wt(WireType::LengthDelimited, owt)?;
+                        oname = decode_str(&mut ob)?;
+                    } else {
+                        skip_field(owt, otag, &mut ob, inner_ctx)?;
+                    }
+                }
+                raw_oneofs.push(OneofDescriptor {
+                    name: oname,
+                    doc: String::new(),
+                });
+            }
+            _ => skip_field(wt, tag, &mut buf, inner_ctx)?,
+        }
+    }
+
+    // Prune synthetic oneofs created by `protoc` for `proto3 optional` fields
+    // and remap remaining real `oneof_index` values.
+    let mut is_synthetic = vec![false; raw_oneofs.len()];
+    for (fd, raw_oi) in fields.iter() {
+        if fd.proto3_optional {
+            if let Some(idx) = raw_oi {
+                if *idx < is_synthetic.len() {
+                    is_synthetic[*idx] = true;
+                }
+            }
+        }
+    }
+    let mut oneofs = Vec::new();
+    let mut remap: Vec<Option<usize>> = Vec::with_capacity(raw_oneofs.len());
+    for (i, od) in raw_oneofs.into_iter().enumerate() {
+        if is_synthetic[i] {
+            remap.push(None);
+        } else {
+            remap.push(Some(oneofs.len()));
+            oneofs.push(od);
+        }
+    }
+    let mut final_fields = Vec::with_capacity(fields.len());
+    for (mut fd, raw_oi) in fields.into_iter() {
+        if !fd.proto3_optional {
+            if let Some(idx) = raw_oi {
+                if idx >= remap.len() {
+                    return Err(Error::schema(
+                        format!(
+                            "oneof_index {} out of range in message `{}`",
+                            idx, name
+                        ),
+                    ));
+                }
+                fd.oneof_index = remap[idx];
+            }
+        }
+        final_fields.push(fd);
+    }
+
+    let full_name = if prefix.is_empty() {
+        format!(".{}", name)
+    } else {
+        format!("{}.{}", prefix, name)
+    };
+    let mut nested_messages = Vec::new();
+    for mbytes in raw_nested_msgs.iter() {
+        nested_messages.push(decode_descriptor_proto(
+            mbytes.as_slice(),
+            full_name.as_str(),
+            inner_ctx,
+        )?);
+    }
+    let mut nested_enums = Vec::new();
+    for ebytes in raw_nested_enums.iter() {
+        nested_enums.push(decode_enum_descriptor_proto(
+            ebytes.as_slice(),
+            full_name.as_str(),
+            inner_ctx,
+        )?);
+    }
+
+    Ok(MessageDescriptor {
+        name,
+        full_name,
+        fields: final_fields,
+        oneofs,
+        nested_messages,
+        nested_enums,
+        is_map_entry,
+        doc: String::new(),
+    })
+}
+
+fn decode_field_descriptor_proto(
+    mut buf: &[u8],
+    ctx: DecodeContext,
+) -> Result<(FieldDescriptor, Option<usize>)> {
+    let mut name = String::new();
+    let mut number = 0u32;
+    let mut label = FieldLabel::Optional;
+    let mut type_code = 0u32;
+    let mut type_name = String::new();
+    let mut default_value = None;
+    let mut oneof_index = None;
+    let mut json_name = String::new();
+    let mut packed = None;
+    let mut proto3_optional = false;
+
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
+            3 => {
+                expect_wt(WireType::Varint, wt)?;
+                number = decode_varint(&mut buf)? as u32;
+            }
+            4 => {
+                expect_wt(WireType::Varint, wt)?;
+                label = match decode_varint(&mut buf)? {
+                    2 => FieldLabel::Required,
+                    3 => FieldLabel::Repeated,
+                    _ => FieldLabel::Optional,
+                };
+            }
+            5 => {
+                expect_wt(WireType::Varint, wt)?;
+                type_code = decode_varint(&mut buf)? as u32;
+            }
+            6 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                type_name = decode_str(&mut buf)?;
+            }
+            7 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                default_value = Some(decode_str(&mut buf)?);
+            }
+            8 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                // FieldOptions: tag 2 = packed
+                let mut opts = decode_len_delimited(&mut buf)?;
+                while !opts.is_empty() {
+                    let (otag, owt) = decode_key(&mut opts)?;
+                    if otag == 2 && owt == WireType::Varint {
+                        packed = Some(decode_varint(&mut opts)? != 0);
+                    } else {
+                        skip_field(owt, otag, &mut opts, ctx)?;
+                    }
+                }
+            }
+            9 => {
+                expect_wt(WireType::Varint, wt)?;
+                oneof_index = Some(decode_varint(&mut buf)? as usize);
+            }
+            10 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                json_name = decode_str(&mut buf)?;
+            }
+            17 => {
+                expect_wt(WireType::Varint, wt)?;
+                proto3_optional = decode_varint(&mut buf)? != 0;
+            }
+            _ => skip_field(wt, tag, &mut buf, ctx)?,
+        }
+    }
+
+    let field_type = match type_code {
+        1 => FieldType::Double,
+        2 => FieldType::Float,
+        3 => FieldType::Int64,
+        4 => FieldType::UInt64,
+        5 => FieldType::Int32,
+        6 => FieldType::Fixed64,
+        7 => FieldType::Fixed32,
+        8 => FieldType::Bool,
+        9 => FieldType::String,
+        11 => FieldType::Message(ensure_leading_dot(type_name.as_str())),
+        12 => FieldType::Bytes,
+        13 => FieldType::UInt32,
+        14 => FieldType::Enum(ensure_leading_dot(type_name.as_str())),
+        15 => FieldType::SFixed32,
+        16 => FieldType::SFixed64,
+        17 => FieldType::SInt32,
+        18 => FieldType::SInt64,
+        _ => FieldType::Unresolved(type_name),
+    };
+
+    if json_name.is_empty() {
+        json_name = snake_to_camel(name.as_str());
+    }
+
+    Ok((
+        FieldDescriptor {
+            name,
+            number,
+            label,
+            field_type,
+            oneof_index: None,
+            proto3_optional,
+            packed,
+            json_name,
+            default_value,
+            doc: String::new(),
+        },
+        oneof_index,
+    ))
+}
+
+fn decode_enum_descriptor_proto(
+    mut buf: &[u8],
+    prefix: &str,
+    ctx: DecodeContext,
+) -> Result<EnumDescriptor> {
+    let mut name = String::new();
+    let mut values = Vec::new();
+    while !buf.is_empty() {
+        let (tag, wt) = decode_key(&mut buf)?;
+        match tag {
+            1 => name = decode_str(&mut buf)?,
+            2 => {
+                let mut vb = decode_len_delimited(&mut buf)?;
+                let mut vname = String::new();
+                let mut vnum = 0i32;
+                while !vb.is_empty() {
+                    let (vtag, vwt) = decode_key(&mut vb)?;
+                    match vtag {
+                        1 => vname = decode_str(&mut vb)?,
+                        2 => vnum = decode_varint(&mut vb)? as i32,
+                        _ => skip_field(vwt, vtag, &mut vb, ctx)?,
+                    }
+                }
+                values.push(EnumValueDescriptor {
+                    name: vname,
+                    number: vnum,
+                    doc: String::new(),
+                });
+            }
+            _ => skip_field(wt, tag, &mut buf, ctx)?,
+        }
+    }
+    let full_name = if prefix.is_empty() {
+        format!(".{}", name)
+    } else {
+        format!("{}.{}", prefix, name)
+    };
+    Ok(EnumDescriptor {
+        name,
+        full_name,
+        values,
+        doc: String::new(),
+    })
+}
+
+// --- Case conversion helpers -------------------------------------------------
+
+pub(crate) fn snake_to_camel(s: &str) -> String {
+    let mut out = String::new();
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push_str(ch.to_uppercase().to_string().as_str());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn snake_to_pascal(s: &str) -> String {
+    let mut out = String::new();
+    let mut upper_next = true;
+    for ch in s.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push_str(ch.to_uppercase().to_string().as_str());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn pascal_to_snake(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch.is_uppercase() {
+            if i > 0 {
+                let prev_lower = chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit();
+                let next_lower = i + 1 < chars.len() && chars[i + 1].is_lowercase();
+                if prev_lower || next_lower {
+                    out.push('_');
+                }
+            }
+            out.push_str(ch.to_lowercase().to_string().as_str());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}

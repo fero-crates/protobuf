@@ -1,0 +1,146 @@
+//! Core Protocol Buffers traits: [`Message`], [`Oneof`], and [`Enumeration`].
+
+use std::{
+    default::Default,
+    marker::{Copy, Sized},
+    option::Option,
+    vec::Vec,
+};
+
+use crate::{
+    error::Result,
+    wire::{DecodeContext, WireType, decode_key, decode_len_delimited, encode_varint},
+};
+
+/// A Protocol Buffers message capable of binary wire encoding and decoding.
+///
+/// Usually implemented via `#[derive(Message)]` or generated from `.proto`
+/// files by [`crate::codegen`].
+pub trait Message: Default + Sized {
+    /// Appends the wire encoding of this message's fields to `buf`.
+    fn encode_raw(&self, buf: &mut Vec<u8>);
+
+    /// Returns the exact encoded wire byte length of this message.
+    fn encoded_len(&self) -> usize;
+
+    /// Merges a single wire field `(tag, wire_type)` into `self`.
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()>;
+
+    /// Resets all fields of this message to their default values.
+    fn clear(&mut self);
+
+    /// Encodes this message into `buf`, reserving exact space upfront.
+    fn encode(&self, buf: &mut Vec<u8>) {
+        let len = self.encoded_len();
+        buf.reserve(len);
+        self.encode_raw(buf);
+    }
+
+    /// Encodes this message into a freshly allocated `Vec<u8>`.
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.encoded_len());
+        self.encode_raw(&mut buf);
+        buf
+    }
+
+    /// Encodes this message prefixed with its varint byte length (useful for
+    /// length-delimited streaming).
+    fn encode_length_delimited(&self, buf: &mut Vec<u8>) {
+        let len = self.encoded_len();
+        encode_varint(len as u64, buf);
+        buf.reserve(len);
+        self.encode_raw(buf);
+    }
+
+    /// Encodes this message with a length prefix into a new `Vec<u8>`.
+    fn encode_length_delimited_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_length_delimited(&mut buf);
+        buf
+    }
+
+    /// Merges an entire encoded message buffer into `self` using the default
+    /// recursion limit.
+    fn merge(&mut self, buf: &[u8]) -> Result<()> {
+        self.merge_with_ctx(buf, DecodeContext::new())
+    }
+
+    /// Merges an encoded message buffer into `self` with a custom [`DecodeContext`].
+    fn merge_with_ctx(&mut self, mut buf: &[u8], ctx: DecodeContext) -> Result<()> {
+        while !buf.is_empty() {
+            let (tag, wire_type) = decode_key(&mut buf)?;
+            self.merge_field(tag, wire_type, &mut buf, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes a new instance of `Self` from `buf`.
+    fn decode(buf: &[u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        msg.merge(buf)?;
+        Ok(msg)
+    }
+
+    /// Decodes a new instance of `Self` from `buf` with a custom recursion limit.
+    fn decode_with_limit(buf: &[u8], recursion_limit: u32) -> Result<Self> {
+        let mut msg = Self::default();
+        msg.merge_with_ctx(buf, DecodeContext::with_limit(recursion_limit))?;
+        Ok(msg)
+    }
+
+    /// Decodes a length-delimited message from `buf`, advancing `buf` past it.
+    fn decode_length_delimited(buf: &mut &[u8]) -> Result<Self> {
+        let slice = decode_len_delimited(buf)?;
+        Self::decode(slice)
+    }
+
+    /// Decodes a length-delimited message from `buf` with a custom recursion limit.
+    fn decode_length_delimited_with_limit(buf: &mut &[u8], recursion_limit: u32) -> Result<Self> {
+        let slice = decode_len_delimited(buf)?;
+        Self::decode_with_limit(slice, recursion_limit)
+    }
+}
+
+/// A Protocol Buffers `oneof` union enum.
+///
+/// Usually derived with `#[derive(Oneof)]`.
+pub trait Oneof: Sized {
+    /// Encodes the active variant's tag and value to `buf`.
+    fn encode(&self, buf: &mut Vec<u8>);
+
+    /// Returns the encoded wire byte length of the active variant.
+    fn encoded_len(&self) -> usize;
+
+    /// Merges a wire field matching one of this `oneof`'s tags into `field`.
+    fn merge(
+        field: &mut Option<Self>,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()>;
+}
+
+/// A Protocol Buffers `enum` type mapping between variants, `i32` wire values,
+/// and canonical Protobuf names.
+///
+/// Usually derived with `#[derive(Enumeration)]`.
+pub trait Enumeration: Copy + Sized {
+    /// Converts the variant to its `i32` wire number.
+    fn to_i32(self) -> i32;
+
+    /// Converts an `i32` wire number into a known variant, or `None` if unknown.
+    fn from_i32(value: i32) -> Option<Self>;
+
+    /// Returns the Protobuf enum value name (for example, `"STATUS_OK"`).
+    fn as_str_name(self) -> &'static str;
+
+    /// Parses a variant from its Protobuf enum value name.
+    fn from_str_name(name: &str) -> Option<Self>;
+}

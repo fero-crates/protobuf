@@ -1,0 +1,900 @@
+//! Compile-time derive macros: `#[derive(Message)]`, `#[derive(Oneof)]`, and
+//! `#[derive(Enumeration)]`.
+
+use std::{
+    collections::HashSet,
+    macros::{AttrArgs, Code, Error, FromAttrs, Kind, TypeInfo, TypeRef, quote},
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+fn c(text: &str) -> Code {
+    Code::from_text(text)
+}
+
+fn validate_tag<N: std::macros::Spanned>(
+    node: &N,
+    tag: i64,
+    seen: &mut HashSet<u32>,
+) -> Result<u32, Error> {
+    if tag < 1 || tag > 536_870_911 {
+        return Err(Error::at(
+            node,
+            format!("protobuf tag {} out of valid range 1..=536870911", tag).as_str(),
+        ));
+    }
+    if tag >= 19000 && tag <= 19999 {
+        return Err(Error::at(
+            node,
+            format!("protobuf tag {} is in reserved range 19000..=19999", tag).as_str(),
+        ));
+    }
+    let t = tag as u32;
+    if !seen.insert(t) {
+        return Err(Error::at(
+            node,
+            format!("duplicate protobuf tag {}", t).as_str(),
+        ));
+    }
+    Ok(t)
+}
+
+struct FieldProtoAttrs {
+    tag: Option<i64>,
+    int32: bool,
+    int64: bool,
+    uint32: bool,
+    uint64: bool,
+    sint32: bool,
+    sint64: bool,
+    fixed32: bool,
+    fixed64: bool,
+    sfixed32: bool,
+    sfixed64: bool,
+    float: bool,
+    double: bool,
+    bool_ty: bool,
+    string: bool,
+    bytes: bool,
+    enumeration: bool,
+    message: bool,
+    map: bool,
+    optional: bool,
+    repeated: bool,
+    packed: bool,
+    unpacked: bool,
+    key: Option<String>,
+    value: Option<String>,
+    oneof: bool,
+    tags: Option<String>,
+    unknown_fields: bool,
+    skip: bool,
+}
+
+impl FromAttrs for FieldProtoAttrs {
+    fn from_attrs(a: &mut AttrArgs) -> Result<FieldProtoAttrs, Error> {
+        Ok(FieldProtoAttrs {
+            tag: a.get::<Option<i64>>("tag")?,
+            int32: a.get::<bool>("int32")?,
+            int64: a.get::<bool>("int64")?,
+            uint32: a.get::<bool>("uint32")?,
+            uint64: a.get::<bool>("uint64")?,
+            sint32: a.get::<bool>("sint32")?,
+            sint64: a.get::<bool>("sint64")?,
+            fixed32: a.get::<bool>("fixed32")?,
+            fixed64: a.get::<bool>("fixed64")?,
+            sfixed32: a.get::<bool>("sfixed32")?,
+            sfixed64: a.get::<bool>("sfixed64")?,
+            float: a.get::<bool>("float")?,
+            double: a.get::<bool>("double")?,
+            bool_ty: a.get::<bool>("bool")?,
+            string: a.get::<bool>("string")?,
+            bytes: a.get::<bool>("bytes")?,
+            enumeration: a.get::<bool>("enumeration")?,
+            message: a.get::<bool>("message")?,
+            map: a.get::<bool>("map")?,
+            optional: a.get::<bool>("optional")?,
+            repeated: a.get::<bool>("repeated")?,
+            packed: a.get::<bool>("packed")?,
+            unpacked: a.get::<bool>("unpacked")?,
+            key: a.get::<Option<String>>("key")?,
+            value: a.get::<Option<String>>("value")?,
+            oneof: a.get::<bool>("oneof")?,
+            tags: a.get::<Option<String>>("tags")?,
+            unknown_fields: a.get::<bool>("unknown_fields")?,
+            skip: a.get::<bool>("skip")?,
+        })
+    }
+}
+
+struct EnumVariantAttrs {
+    name: Option<String>,
+}
+
+impl FromAttrs for EnumVariantAttrs {
+    fn from_attrs(a: &mut AttrArgs) -> Result<EnumVariantAttrs, Error> {
+        Ok(EnumVariantAttrs {
+            name: a.get::<Option<String>>("name")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireKind {
+    Int32,
+    Int64,
+    UInt32,
+    UInt64,
+    SInt32,
+    SInt64,
+    Fixed32,
+    Fixed64,
+    SFixed32,
+    SFixed64,
+    Float,
+    Double,
+    Bool,
+    String,
+    Bytes,
+    Enum,
+    Message,
+}
+
+impl WireKind {
+    fn mod_path(self) -> &'static str {
+        match self {
+            WireKind::Int32 => "::protobuf::encoding::int32",
+            WireKind::Int64 => "::protobuf::encoding::int64",
+            WireKind::UInt32 => "::protobuf::encoding::uint32",
+            WireKind::UInt64 => "::protobuf::encoding::uint64",
+            WireKind::SInt32 => "::protobuf::encoding::sint32",
+            WireKind::SInt64 => "::protobuf::encoding::sint64",
+            WireKind::Fixed32 => "::protobuf::encoding::fixed32",
+            WireKind::Fixed64 => "::protobuf::encoding::fixed64",
+            WireKind::SFixed32 => "::protobuf::encoding::sfixed32",
+            WireKind::SFixed64 => "::protobuf::encoding::sfixed64",
+            WireKind::Float => "::protobuf::encoding::float",
+            WireKind::Double => "::protobuf::encoding::double",
+            WireKind::Bool => "::protobuf::encoding::bool_field",
+            WireKind::String => "::protobuf::encoding::string",
+            WireKind::Bytes => "::protobuf::encoding::bytes",
+            WireKind::Enum => "::protobuf::encoding::enum_field",
+            WireKind::Message => "::protobuf::encoding::message",
+        }
+    }
+
+    fn is_valid_map_key(self) -> bool {
+        match self {
+            WireKind::Float
+            | WireKind::Double
+            | WireKind::Bytes
+            | WireKind::Enum
+            | WireKind::Message => false,
+            _ => true,
+        }
+    }
+
+    fn is_packable(self) -> bool {
+        match self {
+            WireKind::String | WireKind::Bytes | WireKind::Message => false,
+            _ => true,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<WireKind> {
+        match name {
+            "int32" => Some(WireKind::Int32),
+            "int64" => Some(WireKind::Int64),
+            "uint32" => Some(WireKind::UInt32),
+            "uint64" => Some(WireKind::UInt64),
+            "sint32" => Some(WireKind::SInt32),
+            "sint64" => Some(WireKind::SInt64),
+            "fixed32" => Some(WireKind::Fixed32),
+            "fixed64" => Some(WireKind::Fixed64),
+            "sfixed32" => Some(WireKind::SFixed32),
+            "sfixed64" => Some(WireKind::SFixed64),
+            "float" => Some(WireKind::Float),
+            "double" => Some(WireKind::Double),
+            "bool" => Some(WireKind::Bool),
+            "string" => Some(WireKind::String),
+            "bytes" => Some(WireKind::Bytes),
+            "enumeration" | "enum" => Some(WireKind::Enum),
+            "message" => Some(WireKind::Message),
+            _ => None,
+        }
+    }
+}
+
+fn explicit_wire_kind<N: std::macros::Spanned>(
+    node: &N,
+    a: &FieldProtoAttrs,
+) -> Result<Option<WireKind>, Error> {
+    let mut found: Option<WireKind> = None;
+    let flags: [(bool, WireKind); 17] = [
+        (a.int32, WireKind::Int32),
+        (a.int64, WireKind::Int64),
+        (a.uint32, WireKind::UInt32),
+        (a.uint64, WireKind::UInt64),
+        (a.sint32, WireKind::SInt32),
+        (a.sint64, WireKind::SInt64),
+        (a.fixed32, WireKind::Fixed32),
+        (a.fixed64, WireKind::Fixed64),
+        (a.sfixed32, WireKind::SFixed32),
+        (a.sfixed64, WireKind::SFixed64),
+        (a.float, WireKind::Float),
+        (a.double, WireKind::Double),
+        (a.bool_ty, WireKind::Bool),
+        (a.string, WireKind::String),
+        (a.bytes, WireKind::Bytes),
+        (a.enumeration, WireKind::Enum),
+        (a.message, WireKind::Message),
+    ];
+    for &(set, kind) in flags.iter() {
+        if set {
+            if found.is_some() {
+                return Err(Error::at(
+                    node,
+                    "multiple conflicting protobuf wire type attributes on the same field",
+                ));
+            }
+            found = Some(kind);
+        }
+    }
+    Ok(found)
+}
+
+fn infer_wire_kind(ty: &TypeRef) -> WireKind {
+    if ty.is("i32") {
+        WireKind::Int32
+    } else if ty.is("i64") {
+        WireKind::Int64
+    } else if ty.is("u32") {
+        WireKind::UInt32
+    } else if ty.is("u64") {
+        WireKind::UInt64
+    } else if ty.is("f32") {
+        WireKind::Float
+    } else if ty.is("f64") {
+        WireKind::Double
+    } else if ty.is("bool") {
+        WireKind::Bool
+    } else if ty.last_name() == Some("String") {
+        WireKind::String
+    } else if is_vec_u8(ty) {
+        WireKind::Bytes
+    } else {
+        WireKind::Message
+    }
+}
+
+fn is_vec_u8(ty: &TypeRef) -> bool {
+    if ty.last_name() == Some("Vec") {
+        let args = ty.args();
+        if args.len() == 1 && args[0].is("u8") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_box_inner(ty: &TypeRef) -> Option<&TypeRef> {
+    if ty.last_name() == Some("Box") {
+        let args = ty.args();
+        if args.len() == 1 {
+            return Some(&args[0]);
+        }
+    }
+    None
+}
+
+fn parse_tag_list<N: std::macros::Spanned>(
+    node: &N,
+    raw: &str,
+    seen: &mut HashSet<u32>,
+) -> Result<Vec<u32>, Error> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(n) = trimmed.parse::<i64>() else {
+            return Err(Error::at(
+                node,
+                format!("invalid tag `{}` in `tags = \"...\"`", trimmed).as_str(),
+            ));
+        };
+        out.push(validate_tag(node, n, seen)?);
+    }
+    if out.is_empty() {
+        return Err(Error::at(
+            node,
+            "`#[proto(oneof, tags = \"...\")]` must list at least one tag",
+        ));
+    }
+    Ok(out)
+}
+
+/// Derives [`Message`](crate::Message) for a struct.
+///
+/// Each field is annotated with `#[proto(tag = N, ...)]` (or `#[proto(oneof,
+/// tags = "7, 8")]`, `#[proto(unknown_fields)]`, or `#[proto(skip)]`).
+#[derive_macro(Message, attrs = [proto])]
+pub fn derive_message(t: &TypeInfo) -> Result<Code, Error> {
+    if t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[derive(Message)] can only be used on structs (use #[derive(Oneof)] or #[derive(Enumeration)] for enums)",
+        ));
+    }
+    let v = &t.variants()[0];
+    if v.kind() == Kind::Tuple {
+        return Err(Error::at(
+            t,
+            "#[derive(Message)] requires named fields or a unit struct",
+        ));
+    }
+
+    let mut seen_tags: HashSet<u32> = HashSet::new();
+    let mut enc_stmts: Vec<Code> = Vec::new();
+    let mut len_terms: Vec<Code> = Vec::new();
+    let mut merge_arms: Vec<Code> = Vec::new();
+    let mut clear_stmts: Vec<Code> = Vec::new();
+    let mut unknown_field_ident: Option<Code> = None;
+
+    for f in v.fields().iter() {
+        let fa: FieldProtoAttrs = f.parse_attrs("proto")?;
+        let fname = f.ident();
+        let fty = f.ty();
+
+        if fa.skip {
+            clear_stmts.push(quote! { self.#fname = ::std::default::Default::default(); });
+            continue;
+        }
+
+        if fa.unknown_fields {
+            if unknown_field_ident.is_some() {
+                return Err(Error::at(
+                    f,
+                    "a message can only have one `#[proto(unknown_fields)]` field",
+                ));
+            }
+            unknown_field_ident = Some(quote! { #fname });
+            enc_stmts.push(quote! { self.#fname.encode(__buf); });
+            len_terms.push(quote! { self.#fname.encoded_len() });
+            clear_stmts.push(quote! { self.#fname.clear(); });
+            continue;
+        }
+
+        if fa.oneof {
+            let Some(tags_str) = &fa.tags else {
+                return Err(Error::at(
+                    f,
+                    "`#[proto(oneof)]` requires `tags = \"...\"` listing the variant tag numbers",
+                ));
+            };
+            let tags = parse_tag_list(f, tags_str.as_str(), &mut seen_tags)?;
+            let mut pat = Code::new();
+            for (idx, &tg) in tags.iter().enumerate() {
+                if idx > 0 {
+                    pat.push_str(" | ");
+                }
+                pat.push_str(format!("{}u32", tg).as_str());
+            }
+            enc_stmts.push(
+                quote! {
+                if let ::std::option::Option::Some(__v) = &self.#fname {
+                    ::protobuf::Oneof::encode(__v, __buf);
+                }
+            },
+            );
+            len_terms.push(
+                quote! {
+                match &self.#fname {
+                    ::std::option::Option::Some(__v) => ::protobuf::Oneof::encoded_len(__v),
+                    ::std::option::Option::None => 0usize,
+                }
+            },
+            );
+            merge_arms.push(quote! {
+                #pat => ::protobuf::Oneof::merge(&mut self.#fname, __tag, __wire_type, __buf, __ctx),
+            });
+            clear_stmts.push(quote! { self.#fname = ::std::option::Option::None; });
+            continue;
+        }
+
+        let Some(raw_tag) = fa.tag else {
+            return Err(Error::at(
+                f,
+                "field requires `#[proto(tag = N)]` (or `oneof`, `unknown_fields`, or `skip`)",
+            ));
+        };
+        let tag = validate_tag(f, raw_tag, &mut seen_tags)?;
+        let tag_lit = c(format!("{}u32", tag).as_str());
+
+        if fa.packed && fa.unpacked {
+            return Err(Error::at(
+                f,
+                "`packed` and `unpacked` cannot be used together",
+            ));
+        }
+
+        let last = fty.last_name();
+        let args = fty.args();
+
+        // Map fields (HashMap<K, V> or BTreeMap<K, V>)
+        if fa.map || last == Some("HashMap") || last == Some("BTreeMap") {
+            let is_btree = last == Some("BTreeMap");
+            if args.len() != 2 {
+                return Err(Error::at(
+                    f,
+                    "protobuf map field must have type `HashMap<K, V>` or `BTreeMap<K, V>`",
+                ));
+            }
+            let k_kind = match &fa.key {
+                Some(ks) => match WireKind::from_name(ks.as_str()) {
+                    Some(k) => k,
+                    None => {
+                        return Err(Error::at(
+                            f,
+                            format!("unknown protobuf map key type `{}`", ks).as_str(),
+                        ));
+                    }
+                },
+                None => infer_wire_kind(&args[0]),
+            };
+            if !k_kind.is_valid_map_key() {
+                return Err(Error::at(
+                    f,
+                    "invalid protobuf map key type (must be an integral type, bool, or string)",
+                ));
+            }
+            let v_kind = match &fa.value {
+                Some(vs) => match WireKind::from_name(vs.as_str()) {
+                    Some(k) => k,
+                    None => {
+                        return Err(Error::at(
+                            f,
+                            format!("unknown protobuf map value type `{}`", vs).as_str(),
+                        ));
+                    }
+                },
+                None => infer_wire_kind(&args[1]),
+            };
+            let km = c(k_kind.mod_path());
+            let vm = c(v_kind.mod_path());
+            let enc_fn = c(if is_btree {
+                "::protobuf::encoding::map::encode_btreemap"
+            } else {
+                "::protobuf::encoding::map::encode_hashmap"
+            });
+            let len_fn = c(if is_btree {
+                "::protobuf::encoding::map::encoded_len_btreemap"
+            } else {
+                "::protobuf::encoding::map::encoded_len_hashmap"
+            });
+            let mrg_fn = c(if is_btree {
+                "::protobuf::encoding::map::merge_btreemap"
+            } else {
+                "::protobuf::encoding::map::merge_hashmap"
+            });
+            enc_stmts.push(quote! {
+                #enc_fn(#tag_lit, &self.#fname, #km::encode, #km::encoded_len, #vm::encode, #vm::encoded_len, __buf);
+            });
+            len_terms.push(
+                quote! {
+                #len_fn(#tag_lit, &self.#fname, #km::encoded_len, #vm::encoded_len)
+            },
+            );
+            merge_arms.push(quote! {
+                #tag_lit => #mrg_fn(__wire_type, &mut self.#fname, #km::merge, #vm::merge, __buf, __ctx),
+            });
+            clear_stmts.push(quote! { self.#fname.clear(); });
+            continue;
+        }
+
+        let explicit = explicit_wire_kind(f, &fa)?;
+
+        // Option<T> or Option<Box<M>>
+        if last == Some("Option") && args.len() == 1 {
+            let inner = &args[0];
+            if let Some(boxed_inner) = is_box_inner(inner) {
+                let kind = match explicit {
+                    Some(k) => k,
+                    None => infer_wire_kind(boxed_inner),
+                };
+                if kind != WireKind::Message {
+                    return Err(Error::at(
+                        f,
+                        "`Option<Box<T>>` fields are only supported for embedded messages",
+                    ));
+                }
+                enc_stmts.push(quote! { ::protobuf::encoding::message::encode_boxed(#tag_lit, &self.#fname, __buf); });
+                len_terms.push(quote! { ::protobuf::encoding::message::encoded_len_boxed(#tag_lit, &self.#fname) });
+                merge_arms.push(quote! { #tag_lit => ::protobuf::encoding::message::merge_boxed(__wire_type, &mut self.#fname, __buf, __ctx), });
+                clear_stmts.push(quote! { self.#fname = ::std::option::Option::None; });
+                continue;
+            }
+            let kind = match explicit {
+                Some(k) => k,
+                None => infer_wire_kind(inner),
+            };
+            let m = c(kind.mod_path());
+            enc_stmts.push(quote! { #m::encode_optional(#tag_lit, &self.#fname, __buf); });
+            len_terms.push(quote! { #m::encoded_len_optional(#tag_lit, &self.#fname) });
+            merge_arms.push(quote! { #tag_lit => #m::merge_optional(__wire_type, &mut self.#fname, __buf, __ctx), });
+            clear_stmts.push(quote! { self.#fname = ::std::option::Option::None; });
+            continue;
+        }
+
+        // Bytes (Vec<u8>) vs Repeated (Vec<T>, including Vec<Vec<u8>>)
+        if last == Some("Vec") && args.len() == 1 && !is_vec_u8(fty) {
+            let elem = &args[0];
+            let kind = match explicit {
+                Some(k) => k,
+                None => infer_wire_kind(elem),
+            };
+            let m = c(kind.mod_path());
+            let use_packed = kind.is_packable() && !fa.unpacked;
+            if use_packed {
+                enc_stmts
+                    .push(quote! { #m::encode_packed(#tag_lit, self.#fname.as_slice(), __buf); });
+                len_terms.push(quote! { #m::encoded_len_packed(#tag_lit, self.#fname.as_slice()) });
+            } else {
+                enc_stmts
+                    .push(quote! { #m::encode_repeated(#tag_lit, self.#fname.as_slice(), __buf); });
+                len_terms
+                    .push(quote! { #m::encoded_len_repeated(#tag_lit, self.#fname.as_slice()) });
+            }
+            merge_arms.push(quote! { #tag_lit => #m::merge_repeated(__wire_type, &mut self.#fname, __buf, __ctx), });
+            clear_stmts.push(quote! { self.#fname.clear(); });
+            continue;
+        }
+
+        if fa.optional {
+            return Err(Error::at(
+                f,
+                "`#[proto(optional)]` requires a field of type `Option<T>`",
+            ));
+        }
+        if fa.repeated {
+            return Err(Error::at(
+                f,
+                "`#[proto(repeated)]` requires a field of type `Vec<T>`",
+            ));
+        }
+
+        // Plain singular field (scalar, bytes, enum, or non-optional message)
+        let kind = match explicit {
+            Some(k) => k,
+            None => infer_wire_kind(fty),
+        };
+        let m = c(kind.mod_path());
+        enc_stmts.push(quote! { #m::encode(#tag_lit, &self.#fname, __buf); });
+        len_terms.push(quote! { #m::encoded_len(#tag_lit, &self.#fname) });
+        merge_arms
+            .push(quote! { #tag_lit => #m::merge(__wire_type, &mut self.#fname, __buf, __ctx), });
+        if kind == WireKind::String || kind == WireKind::Bytes {
+            clear_stmts.push(quote! { self.#fname.clear(); });
+        } else if kind == WireKind::Message {
+            clear_stmts.push(quote! { ::protobuf::Message::clear(&mut self.#fname); });
+        } else {
+            clear_stmts.push(quote! { self.#fname = ::std::default::Default::default(); });
+        }
+    }
+
+    let len_expr = if len_terms.is_empty() {
+        c("0usize")
+    } else {
+        let mut expr = len_terms[0].clone();
+        for term in len_terms[1..].iter() {
+            expr = quote! { #expr + (#term) };
+        }
+        expr
+    };
+
+    let fallback_arm = match unknown_field_ident {
+        Some(uf) => quote! { _ => self.#uf.merge_field(__tag, __wire_type, __buf, __ctx), },
+        None => quote! { _ => ::protobuf::wire::skip_field(__wire_type, __tag, __buf, __ctx), },
+    };
+
+    let methods = quote! {
+        fn encode_raw(&self, __buf: &mut ::std::vec::Vec<u8>) {
+            let _ = __buf;
+            #enc_stmts
+        }
+
+        fn encoded_len(&self) -> usize {
+            #len_expr
+        }
+
+        fn merge_field(
+            &mut self,
+            __tag: u32,
+            __wire_type: ::protobuf::wire::WireType,
+            __buf: &mut &[u8],
+            __ctx: ::protobuf::wire::DecodeContext,
+        ) -> ::protobuf::Result<()> {
+            match __tag {
+                #merge_arms
+                #fallback_arm
+            }
+        }
+
+        fn clear(&mut self) {
+            #clear_stmts
+        }
+    };
+
+    Ok(t.impl_for("::protobuf::Message", methods))
+}
+
+/// Derives [`Oneof`](crate::Oneof) for an enum whose variants each wrap one
+/// field annotated with `#[proto(tag = N, ...)]`.
+#[derive_macro(Oneof, attrs = [proto])]
+pub fn derive_oneof(t: &TypeInfo) -> Result<Code, Error> {
+    if !t.is_enum() {
+        return Err(Error::at(t, "#[derive(Oneof)] can only be used on enums"));
+    }
+
+    let mut seen_tags: HashSet<u32> = HashSet::new();
+    let mut enc_arms: Vec<Code> = Vec::new();
+    let mut len_arms: Vec<Code> = Vec::new();
+    let mut merge_arms: Vec<Code> = Vec::new();
+
+    for v in t.variants().iter() {
+        if v.kind() != Kind::Tuple || v.fields().len() != 1 {
+            return Err(Error::at(
+                v,
+                "every #[derive(Oneof)] variant must be a single-field tuple variant `Variant(T)`",
+            ));
+        }
+        let va: FieldProtoAttrs = v.parse_attrs("proto")?;
+        let Some(raw_tag) = va.tag else {
+            return Err(Error::at(
+                v,
+                "#[derive(Oneof)] variant requires `#[proto(tag = N)]`",
+            ));
+        };
+        let tag = validate_tag(v, raw_tag, &mut seen_tags)?;
+        let tag_lit = c(format!("{}u32", tag).as_str());
+        let vpath = v.path();
+        let fty = v.fields()[0].ty();
+        let explicit = explicit_wire_kind(v, &va)?;
+
+        if let Some(boxed_inner) = is_box_inner(fty) {
+            let kind = match explicit {
+                Some(k) => k,
+                None => infer_wire_kind(boxed_inner),
+            };
+            if kind != WireKind::Message {
+                return Err(Error::at(
+                    v,
+                    "`Box<T>` oneof variants are only supported for embedded messages",
+                ));
+            }
+            enc_arms.push(quote! { #vpath(__val) => ::protobuf::encoding::message::encode(#tag_lit, &**__val, __buf), });
+            len_arms.push(quote! { #vpath(__val) => ::protobuf::encoding::message::encoded_len(#tag_lit, &**__val), });
+            merge_arms.push(quote! {
+                #tag_lit => {
+                    let mut __m = match __field.take() {
+                        ::std::option::Option::Some(#vpath(__existing)) => __existing,
+                        _ => ::std::boxed::Box::new(<#boxed_inner as ::std::default::Default>::default()),
+                    };
+                    ::protobuf::encoding::message::merge(__wire_type, &mut *__m, __buf, __ctx)?;
+                    *__field = ::std::option::Option::Some(#vpath(__m));
+                    ::std::result::Result::Ok(())
+                }
+            });
+            continue;
+        }
+
+        let kind = match explicit {
+            Some(k) => k,
+            None => infer_wire_kind(fty),
+        };
+        let m = c(kind.mod_path());
+        if kind == WireKind::Message {
+            enc_arms.push(quote! { #vpath(__val) => #m::encode(#tag_lit, __val, __buf), });
+            len_arms.push(quote! { #vpath(__val) => #m::encoded_len(#tag_lit, __val), });
+            merge_arms.push(
+                quote! {
+                #tag_lit => {
+                    let mut __m = <#fty as ::std::default::Default>::default();
+                    if let ::std::option::Option::Some(#vpath(__existing)) = __field.take() {
+                        __m = __existing;
+                    }
+                    #m::merge(__wire_type, &mut __m, __buf, __ctx)?;
+                    *__field = ::std::option::Option::Some(#vpath(__m));
+                    ::std::result::Result::Ok(())
+                }
+            },
+            );
+        } else {
+            enc_arms.push(quote! { #vpath(__val) => #m::encode_always(#tag_lit, __val, __buf), });
+            len_arms.push(quote! { #vpath(__val) => #m::encoded_len_always(#tag_lit, __val), });
+            merge_arms.push(
+                quote! {
+                #tag_lit => {
+                    let mut __val = <#fty as ::std::default::Default>::default();
+                    #m::merge(__wire_type, &mut __val, __buf, __ctx)?;
+                    *__field = ::std::option::Option::Some(#vpath(__val));
+                    ::std::result::Result::Ok(())
+                }
+            },
+            );
+        }
+    }
+
+    let methods = quote! {
+        fn encode(&self, __buf: &mut ::std::vec::Vec<u8>) {
+            match self {
+                #enc_arms
+            }
+        }
+
+        fn encoded_len(&self) -> usize {
+            match self {
+                #len_arms
+            }
+        }
+
+        fn merge(
+            __field: &mut ::std::option::Option<Self>,
+            __tag: u32,
+            __wire_type: ::protobuf::wire::WireType,
+            __buf: &mut &[u8],
+            __ctx: ::protobuf::wire::DecodeContext,
+        ) -> ::protobuf::Result<()> {
+            match __tag {
+                #merge_arms
+                _ => ::protobuf::wire::skip_field(__wire_type, __tag, __buf, __ctx),
+            }
+        }
+    };
+
+    Ok(t.impl_for_with("::protobuf::Oneof", c("::protobuf::Message"), methods))
+}
+
+fn parse_discriminant_literal(raw: &str) -> Option<i64> {
+    let mut cleaned = String::new();
+    for ch in raw.chars() {
+        if ch != ' ' && ch != '\t' && ch != '_' {
+            cleaned.push(ch);
+        }
+    }
+    let s = cleaned.as_str();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, s.strip_prefix('+').unwrap_or(s))
+    };
+    let rest = rest
+        .strip_suffix("i32")
+        .or_else(|| rest.strip_suffix("isize"))
+        .or_else(|| rest.strip_suffix("i64"))
+        .unwrap_or(rest);
+    let mag = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if let Some(oct) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+        i64::from_str_radix(oct, 8).ok()?
+    } else if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2).ok()?
+    } else {
+        rest.parse::<i64>().ok()?
+    };
+    Some(if neg { -mag } else { mag })
+}
+
+/// Derives [`Enumeration`](crate::Enumeration) for a unit-variant enum.
+#[derive_macro(Enumeration, attrs = [proto])]
+pub fn derive_enumeration(t: &TypeInfo) -> Result<Code, Error> {
+    if !t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[derive(Enumeration)] can only be used on enums",
+        ));
+    }
+
+    let mut to_arms: Vec<Code> = Vec::new();
+    let mut from_arms: Vec<Code> = Vec::new();
+    let mut name_arms: Vec<Code> = Vec::new();
+    let mut from_name_arms: Vec<Code> = Vec::new();
+    let mut seen_vals: HashSet<i32> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut next_val: i64 = 0;
+
+    for v in t.variants().iter() {
+        if v.kind() != Kind::Unit {
+            return Err(Error::at(
+                v,
+                "#[derive(Enumeration)] only supports unit variants",
+            ));
+        }
+        let disc = v.discriminant().trim();
+        let val: i32 = if disc.is_empty() {
+            if next_val < i32::MIN as i64 || next_val > i32::MAX as i64 {
+                return Err(Error::at(
+                    v,
+                    format!("implicit enum discriminant {} out of i32 range", next_val).as_str(),
+                ));
+            }
+            let cur = next_val as i32;
+            next_val += 1;
+            cur
+        } else {
+            let Some(parsed) = parse_discriminant_literal(disc) else {
+                return Err(Error::at(
+                    v,
+                    format!("invalid integer discriminant `{}`", disc).as_str(),
+                ));
+            };
+            if parsed < i32::MIN as i64 || parsed > i32::MAX as i64 {
+                return Err(Error::at(
+                    v,
+                    format!("enum discriminant {} out of i32 range", parsed).as_str(),
+                ));
+            }
+            next_val = parsed + 1;
+            parsed as i32
+        };
+
+        if !seen_vals.insert(val) {
+            return Err(Error::at(
+                v,
+                format!("duplicate enum discriminant {}", val).as_str(),
+            ));
+        }
+
+        let va: EnumVariantAttrs = v.parse_attrs("proto")?;
+        let proto_name = match va.name {
+            Some(s) => s,
+            None => v.name().to_string(),
+        };
+        if !seen_names.insert(proto_name.clone()) {
+            return Err(Error::at(
+                v,
+                format!("duplicate enum wire name `{}`", proto_name).as_str(),
+            ));
+        }
+        let vpath = v.path();
+        let val_lit = c(format!("{}i32", val).as_str());
+
+        to_arms.push(quote! { #vpath => #val_lit, });
+        from_arms.push(quote! { #val_lit => ::std::option::Option::Some(#vpath), });
+        name_arms.push(quote! { #vpath => #proto_name, });
+        from_name_arms.push(quote! { #proto_name => ::std::option::Option::Some(#vpath), });
+    }
+
+    let methods = quote! {
+        fn to_i32(self) -> i32 {
+            match self {
+                #to_arms
+            }
+        }
+
+        fn from_i32(__value: i32) -> ::std::option::Option<Self> {
+            match __value {
+                #from_arms
+                _ => ::std::option::Option::None,
+            }
+        }
+
+        fn as_str_name(self) -> &'static str {
+            match self {
+                #name_arms
+            }
+        }
+
+        fn from_str_name(__name: &str) -> ::std::option::Option<Self> {
+            match __name {
+                #from_name_arms
+                _ => ::std::option::Option::None,
+            }
+        }
+    };
+
+    Ok(t.impl_for_with("::protobuf::Enumeration", Code::new(), methods))
+}

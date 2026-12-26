@@ -1,0 +1,1146 @@
+//! Field-level Protocol Buffers wire encoding and decoding helpers.
+//!
+//! Used by both `#[derive(Message)]` / `#[derive(Oneof)]` and `.proto`
+//! generated code, as well as hand-written [`Message`](crate::Message)
+//! implementations.
+
+use std::{
+    boxed::Box,
+    cmp::{Eq, Ord},
+    collections::{BTreeMap, HashMap},
+    default::Default,
+    hash::Hash,
+    option::Option::{self, None, Some},
+    str,
+    string::String,
+    vec::Vec,
+};
+
+use crate::{
+    error::{Error, Result},
+    message::{Enumeration, Message},
+    wire::{
+        DecodeContext, WireType, decode_f32, decode_f64, decode_fixed32, decode_fixed64,
+        decode_key, decode_len_delimited, decode_varint, encode_f32, encode_f64, encode_fixed32,
+        encode_fixed64, encode_key, encode_varint, encoded_len_varint, key_len, skip_field,
+        zigzag_decode_i32, zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
+    },
+};
+
+fn check_wire(expected: WireType, expected_name: &str, got: WireType) -> Result<()> {
+    if got != expected {
+        return Err(Error::wire_mismatch(expected_name, got.as_u32()));
+    }
+    Ok(())
+}
+
+// --- Macro to generate uniform scalar encoding submodules --------------------
+
+macro_rules! impl_numeric_mod_body {
+    (
+        $ty:ty,
+        $wire:expr,
+        $wire_name:literal,
+        $is_default:expr,
+        $enc_raw:expr,
+        $len_raw:expr,
+        $dec_raw:expr
+    ) => {
+        use std::{
+            option::Option::{self, None, Some},
+            vec::Vec,
+        };
+
+        use super::*;
+        use crate::{
+            error::Result,
+            wire::{
+                DecodeContext, WireType, decode_len_delimited, encode_key, encode_varint,
+                encoded_len_varint, key_len,
+            },
+        };
+
+        /// Encodes a proto3 implicit-presence field (omitted when equal to the default value).
+        pub fn encode(tag: u32, value: &$ty, buf: &mut Vec<u8>) {
+            let is_def: fn(&$ty) -> bool = $is_default;
+            if !is_def(value) {
+                encode_always(tag, value, buf);
+            }
+        }
+
+        /// Encodes the field unconditionally (used for `optional`, `oneof`, and `proto2` fields).
+        pub fn encode_always(tag: u32, value: &$ty, buf: &mut Vec<u8>) {
+            let enc: fn($ty, &mut Vec<u8>) = $enc_raw;
+            encode_key(tag, $wire, buf);
+            enc(*value, buf);
+        }
+
+        /// Encodes an explicit-presence `Option` field.
+        pub fn encode_optional(tag: u32, value: &Option<$ty>, buf: &mut Vec<u8>) {
+            if let Some(v) = value {
+                encode_always(tag, v, buf);
+            }
+        }
+
+        /// Encodes a repeated field using packed encoding (proto3 default).
+        pub fn encode_packed(tag: u32, values: &[$ty], buf: &mut Vec<u8>) {
+            if values.is_empty() {
+                return;
+            }
+            let enc: fn($ty, &mut Vec<u8>) = $enc_raw;
+            let len_fn: fn($ty) -> usize = $len_raw;
+            let mut payload_len = 0usize;
+            for v in values.iter() {
+                payload_len += len_fn(*v);
+            }
+            encode_key(tag, WireType::LengthDelimited, buf);
+            encode_varint(payload_len as u64, buf);
+            for v in values.iter() {
+                enc(*v, &mut *buf);
+            }
+        }
+
+        /// Encodes a repeated field using unpacked encoding (one key per element).
+        pub fn encode_repeated(tag: u32, values: &[$ty], buf: &mut Vec<u8>) {
+            for v in values.iter() {
+                encode_always(tag, v, buf);
+            }
+        }
+
+        /// Returns the encoded length of a proto3 implicit-presence field.
+        pub fn encoded_len(tag: u32, value: &$ty) -> usize {
+            let is_def: fn(&$ty) -> bool = $is_default;
+            if is_def(value) {
+                0
+            } else {
+                encoded_len_always(tag, value)
+            }
+        }
+
+        /// Returns the encoded length when written unconditionally.
+        pub fn encoded_len_always(tag: u32, value: &$ty) -> usize {
+            let len_fn: fn($ty) -> usize = $len_raw;
+            key_len(tag) + len_fn(*value)
+        }
+
+        /// Returns the encoded length of an explicit-presence `Option` field.
+        pub fn encoded_len_optional(tag: u32, value: &Option<$ty>) -> usize {
+            match value {
+                Some(v) => encoded_len_always(tag, v),
+                None => 0,
+            }
+        }
+
+        /// Returns the encoded length of a packed repeated field.
+        pub fn encoded_len_packed(tag: u32, values: &[$ty]) -> usize {
+            if values.is_empty() {
+                return 0;
+            }
+            let len_fn: fn($ty) -> usize = $len_raw;
+            let mut payload_len = 0usize;
+            for v in values.iter() {
+                payload_len += len_fn(*v);
+            }
+            key_len(tag) + encoded_len_varint(payload_len as u64) + payload_len
+        }
+
+        /// Returns the encoded length of an unpacked repeated field.
+        pub fn encoded_len_repeated(tag: u32, values: &[$ty]) -> usize {
+            let len_fn: fn($ty) -> usize = $len_raw;
+            let klen = key_len(tag);
+            let mut total = 0usize;
+            for v in values.iter() {
+                total += klen + len_fn(*v);
+            }
+            total
+        }
+
+        /// Decodes a scalar value into `value`.
+        pub fn merge(
+            wire_type: WireType,
+            value: &mut $ty,
+            buf: &mut &[u8],
+            _ctx: DecodeContext,
+        ) -> Result<()> {
+            check_wire($wire, $wire_name, wire_type)?;
+            let dec: fn(&mut &[u8]) -> Result<$ty> = $dec_raw;
+            *value = dec(buf)?;
+            Ok(())
+        }
+
+        /// Decodes a scalar value into an `Option` field.
+        pub fn merge_optional(
+            wire_type: WireType,
+            value: &mut Option<$ty>,
+            buf: &mut &[u8],
+            ctx: DecodeContext,
+        ) -> Result<()> {
+            let mut v = Default::default();
+            merge(wire_type, &mut v, buf, ctx)?;
+            *value = Some(v);
+            Ok(())
+        }
+
+        /// Decodes either a packed or unpacked repeated element(s) into `values`.
+        pub fn merge_repeated(
+            wire_type: WireType,
+            values: &mut Vec<$ty>,
+            buf: &mut &[u8],
+            ctx: DecodeContext,
+        ) -> Result<()> {
+            let dec: fn(&mut &[u8]) -> Result<$ty> = $dec_raw;
+            if wire_type == WireType::LengthDelimited {
+                let mut packed = decode_len_delimited(buf)?;
+                while !packed.is_empty() {
+                    values.push(dec(&mut packed)?);
+                }
+                Ok(())
+            } else {
+                let mut v = Default::default();
+                merge(wire_type, &mut v, buf, ctx)?;
+                values.push(v);
+                Ok(())
+            }
+        }
+    };
+}
+
+fn enc_i32(v: i32, buf: &mut Vec<u8>) {
+    encode_varint((v as i64) as u64, buf);
+}
+fn len_i32(v: i32) -> usize {
+    encoded_len_varint((v as i64) as u64)
+}
+fn dec_i32(buf: &mut &[u8]) -> Result<i32> {
+    Ok(decode_varint(buf)? as i32)
+}
+
+fn enc_i64(v: i64, buf: &mut Vec<u8>) {
+    encode_varint(v as u64, buf);
+}
+fn len_i64(v: i64) -> usize {
+    encoded_len_varint(v as u64)
+}
+fn dec_i64(buf: &mut &[u8]) -> Result<i64> {
+    Ok(decode_varint(buf)? as i64)
+}
+
+fn enc_u32(v: u32, buf: &mut Vec<u8>) {
+    encode_varint(v as u64, buf);
+}
+fn len_u32(v: u32) -> usize {
+    encoded_len_varint(v as u64)
+}
+fn dec_u32(buf: &mut &[u8]) -> Result<u32> {
+    Ok(decode_varint(buf)? as u32)
+}
+
+fn enc_u64(v: u64, buf: &mut Vec<u8>) {
+    encode_varint(v, buf);
+}
+fn len_u64(v: u64) -> usize {
+    encoded_len_varint(v)
+}
+fn dec_u64(buf: &mut &[u8]) -> Result<u64> {
+    decode_varint(buf)
+}
+
+fn enc_sint32(v: i32, buf: &mut Vec<u8>) {
+    encode_varint(zigzag_encode_i32(v) as u64, buf);
+}
+fn len_sint32(v: i32) -> usize {
+    encoded_len_varint(zigzag_encode_i32(v) as u64)
+}
+fn dec_sint32(buf: &mut &[u8]) -> Result<i32> {
+    Ok(zigzag_decode_i32(decode_varint(buf)? as u32))
+}
+
+fn enc_sint64(v: i64, buf: &mut Vec<u8>) {
+    encode_varint(zigzag_encode_i64(v), buf);
+}
+fn len_sint64(v: i64) -> usize {
+    encoded_len_varint(zigzag_encode_i64(v))
+}
+fn dec_sint64(buf: &mut &[u8]) -> Result<i64> {
+    Ok(zigzag_decode_i64(decode_varint(buf)?))
+}
+
+fn len_4_u32(_: u32) -> usize {
+    4
+}
+fn len_4_i32(_: i32) -> usize {
+    4
+}
+fn len_4_f32(_: f32) -> usize {
+    4
+}
+fn len_8_u64(_: u64) -> usize {
+    8
+}
+fn len_8_i64(_: i64) -> usize {
+    8
+}
+fn len_8_f64(_: f64) -> usize {
+    8
+}
+
+fn enc_sfixed32(v: i32, buf: &mut Vec<u8>) {
+    encode_fixed32(v as u32, buf);
+}
+fn dec_sfixed32(buf: &mut &[u8]) -> Result<i32> {
+    Ok(decode_fixed32(buf)? as i32)
+}
+
+fn enc_sfixed64(v: i64, buf: &mut Vec<u8>) {
+    encode_fixed64(v as u64, buf);
+}
+fn dec_sfixed64(buf: &mut &[u8]) -> Result<i64> {
+    Ok(decode_fixed64(buf)? as i64)
+}
+
+fn enc_bool(v: bool, buf: &mut Vec<u8>) {
+    buf.push(if v { 1 } else { 0 });
+}
+fn len_bool(_: bool) -> usize {
+    1
+}
+fn dec_bool(buf: &mut &[u8]) -> Result<bool> {
+    Ok(decode_varint(buf)? != 0)
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_f32(v: &f32) -> bool {
+    v.to_bits() == 0
+}
+fn is_zero_f64(v: &f64) -> bool {
+    v.to_bits() == 0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Encoding helpers for Protocol Buffers `int32` fields.
+pub mod int32 {
+    super::impl_numeric_mod_body!(i32, WireType::Varint, "varint", is_zero_i32, enc_i32, len_i32, dec_i32);
+}
+
+/// Encoding helpers for Protocol Buffers `int64` fields.
+pub mod int64 {
+    super::impl_numeric_mod_body!(i64, WireType::Varint, "varint", is_zero_i64, enc_i64, len_i64, dec_i64);
+}
+
+/// Encoding helpers for Protocol Buffers `uint32` fields.
+pub mod uint32 {
+    super::impl_numeric_mod_body!(u32, WireType::Varint, "varint", is_zero_u32, enc_u32, len_u32, dec_u32);
+}
+
+/// Encoding helpers for Protocol Buffers `uint64` fields.
+pub mod uint64 {
+    super::impl_numeric_mod_body!(u64, WireType::Varint, "varint", is_zero_u64, enc_u64, len_u64, dec_u64);
+}
+
+/// Encoding helpers for Protocol Buffers `sint32` (ZigZag) fields.
+pub mod sint32 {
+    super::impl_numeric_mod_body!(i32, WireType::Varint, "varint", is_zero_i32, enc_sint32, len_sint32, dec_sint32);
+}
+
+/// Encoding helpers for Protocol Buffers `sint64` (ZigZag) fields.
+pub mod sint64 {
+    super::impl_numeric_mod_body!(i64, WireType::Varint, "varint", is_zero_i64, enc_sint64, len_sint64, dec_sint64);
+}
+
+/// Encoding helpers for Protocol Buffers `fixed32` fields.
+pub mod fixed32 {
+    super::impl_numeric_mod_body!(
+        u32,
+        WireType::ThirtyTwoBit,
+        "32-bit",
+        is_zero_u32,
+        encode_fixed32,
+        len_4_u32,
+        decode_fixed32
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `fixed64` fields.
+pub mod fixed64 {
+    super::impl_numeric_mod_body!(
+        u64,
+        WireType::SixtyFourBit,
+        "64-bit",
+        is_zero_u64,
+        encode_fixed64,
+        len_8_u64,
+        decode_fixed64
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `sfixed32` fields.
+pub mod sfixed32 {
+    super::impl_numeric_mod_body!(
+        i32,
+        WireType::ThirtyTwoBit,
+        "32-bit",
+        is_zero_i32,
+        enc_sfixed32,
+        len_4_i32,
+        dec_sfixed32
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `sfixed64` fields.
+pub mod sfixed64 {
+    super::impl_numeric_mod_body!(
+        i64,
+        WireType::SixtyFourBit,
+        "64-bit",
+        is_zero_i64,
+        enc_sfixed64,
+        len_8_i64,
+        dec_sfixed64
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `float` (`f32`) fields.
+pub mod float {
+    super::impl_numeric_mod_body!(
+        f32,
+        WireType::ThirtyTwoBit,
+        "32-bit",
+        is_zero_f32,
+        encode_f32,
+        len_4_f32,
+        decode_f32
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `double` (`f64`) fields.
+pub mod double {
+    super::impl_numeric_mod_body!(
+        f64,
+        WireType::SixtyFourBit,
+        "64-bit",
+        is_zero_f64,
+        encode_f64,
+        len_8_f64,
+        decode_f64
+    );
+}
+
+/// Encoding helpers for Protocol Buffers `bool` fields.
+pub mod bool_field {
+    super::impl_numeric_mod_body!(bool, WireType::Varint, "varint", is_false, enc_bool, len_bool, dec_bool);
+}
+
+// --- String fields -----------------------------------------------------------
+
+/// Encoding helpers for Protocol Buffers `string` fields.
+pub mod string {
+    use std::{
+        convert::AsRef,
+        marker::Sized,
+        option::Option::{self, None, Some},
+        str,
+        string::String,
+        vec::Vec,
+    };
+
+    use super::check_wire;
+    use crate::{
+        error::{Error, Result},
+        wire::{
+            DecodeContext, WireType, decode_len_delimited, encode_key, encode_varint,
+            encoded_len_varint, key_len,
+        },
+    };
+
+    /// Encodes a proto3 implicit-presence string (omitted when empty).
+    pub fn encode<S: AsRef<str> + ?Sized>(tag: u32, value: &S, buf: &mut Vec<u8>) {
+        let s = value.as_ref();
+        if !s.is_empty() {
+            encode_always(tag, s, buf);
+        }
+    }
+
+    /// Encodes a string field unconditionally.
+    pub fn encode_always<S: AsRef<str> + ?Sized>(tag: u32, value: &S, buf: &mut Vec<u8>) {
+        let s = value.as_ref();
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(s.len() as u64, buf);
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    /// Encodes an explicit-presence `Option<String>` field.
+    pub fn encode_optional(tag: u32, value: &Option<String>, buf: &mut Vec<u8>) {
+        if let Some(v) = value {
+            encode_always(tag, v.as_str(), buf);
+        }
+    }
+
+    /// Encodes a repeated string field.
+    pub fn encode_repeated(tag: u32, values: &[String], buf: &mut Vec<u8>) {
+        for v in values.iter() {
+            encode_always(tag, v.as_str(), buf);
+        }
+    }
+
+    /// Returns the encoded length of a proto3 implicit-presence string.
+    pub fn encoded_len<S: AsRef<str> + ?Sized>(tag: u32, value: &S) -> usize {
+        let s = value.as_ref();
+        if s.is_empty() {
+            0
+        } else {
+            encoded_len_always(tag, s)
+        }
+    }
+
+    /// Returns the encoded length when written unconditionally.
+    pub fn encoded_len_always<S: AsRef<str> + ?Sized>(tag: u32, value: &S) -> usize {
+        let s = value.as_ref();
+        key_len(tag) + encoded_len_varint(s.len() as u64) + s.len()
+    }
+
+    /// Returns the encoded length of an `Option<String>` field.
+    pub fn encoded_len_optional(tag: u32, value: &Option<String>) -> usize {
+        match value {
+            Some(v) => encoded_len_always(tag, v.as_str()),
+            None => 0,
+        }
+    }
+
+    /// Returns the encoded length of a repeated string field.
+    pub fn encoded_len_repeated(tag: u32, values: &[String]) -> usize {
+        let mut total = 0usize;
+        for v in values.iter() {
+            total += encoded_len_always(tag, v.as_str());
+        }
+        total
+    }
+
+    /// Decodes a UTF-8 string field into `value`.
+    pub fn merge(
+        wire_type: WireType,
+        value: &mut String,
+        buf: &mut &[u8],
+        _ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let bytes = decode_len_delimited(buf)?;
+        let Ok(s) = str::from_utf8(bytes) else {
+            return Err(Error::invalid_utf8());
+        };
+        value.clear();
+        value.push_str(s);
+        Ok(())
+    }
+
+    /// Decodes a UTF-8 string field into `Option<String>`.
+    pub fn merge_optional(
+        wire_type: WireType,
+        value: &mut Option<String>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let mut s = String::new();
+        merge(wire_type, &mut s, buf, ctx)?;
+        *value = Some(s);
+        Ok(())
+    }
+
+    /// Appends a decoded UTF-8 string element into `values`.
+    pub fn merge_repeated(
+        wire_type: WireType,
+        values: &mut Vec<String>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let mut s = String::new();
+        merge(wire_type, &mut s, buf, ctx)?;
+        values.push(s);
+        Ok(())
+    }
+}
+
+// --- Bytes fields ------------------------------------------------------------
+
+/// Encoding helpers for Protocol Buffers `bytes` fields.
+pub mod bytes {
+    use std::{
+        convert::AsRef,
+        marker::Sized,
+        option::Option::{self, None, Some},
+        vec::Vec,
+    };
+
+    use super::check_wire;
+    use crate::{
+        error::Result,
+        wire::{
+            DecodeContext, WireType, decode_len_delimited, encode_key, encode_varint,
+            encoded_len_varint, key_len,
+        },
+    };
+
+    /// Encodes a proto3 implicit-presence `bytes` field (omitted when empty).
+    pub fn encode<B: AsRef<[u8]> + ?Sized>(tag: u32, value: &B, buf: &mut Vec<u8>) {
+        let b = value.as_ref();
+        if !b.is_empty() {
+            encode_always(tag, b, buf);
+        }
+    }
+
+    /// Encodes a `bytes` field unconditionally.
+    pub fn encode_always<B: AsRef<[u8]> + ?Sized>(tag: u32, value: &B, buf: &mut Vec<u8>) {
+        let b = value.as_ref();
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(b.len() as u64, buf);
+        buf.extend_from_slice(b);
+    }
+
+    /// Encodes an explicit-presence `Option<Vec<u8>>` field.
+    pub fn encode_optional(tag: u32, value: &Option<Vec<u8>>, buf: &mut Vec<u8>) {
+        if let Some(v) = value {
+            encode_always(tag, v.as_slice(), buf);
+        }
+    }
+
+    /// Encodes a repeated `bytes` field.
+    pub fn encode_repeated(tag: u32, values: &[Vec<u8>], buf: &mut Vec<u8>) {
+        for v in values.iter() {
+            encode_always(tag, v.as_slice(), buf);
+        }
+    }
+
+    /// Returns the encoded length of a proto3 implicit-presence `bytes` field.
+    pub fn encoded_len<B: AsRef<[u8]> + ?Sized>(tag: u32, value: &B) -> usize {
+        let b = value.as_ref();
+        if b.is_empty() {
+            0
+        } else {
+            encoded_len_always(tag, b)
+        }
+    }
+
+    /// Returns the encoded length when written unconditionally.
+    pub fn encoded_len_always<B: AsRef<[u8]> + ?Sized>(tag: u32, value: &B) -> usize {
+        let b = value.as_ref();
+        key_len(tag) + encoded_len_varint(b.len() as u64) + b.len()
+    }
+
+    /// Returns the encoded length of an `Option<Vec<u8>>` field.
+    pub fn encoded_len_optional(tag: u32, value: &Option<Vec<u8>>) -> usize {
+        match value {
+            Some(v) => encoded_len_always(tag, v.as_slice()),
+            None => 0,
+        }
+    }
+
+    /// Returns the encoded length of a repeated `bytes` field.
+    pub fn encoded_len_repeated(tag: u32, values: &[Vec<u8>]) -> usize {
+        let mut total = 0usize;
+        for v in values.iter() {
+            total += encoded_len_always(tag, v.as_slice());
+        }
+        total
+    }
+
+    /// Decodes a `bytes` field into `value`.
+    pub fn merge(
+        wire_type: WireType,
+        value: &mut Vec<u8>,
+        buf: &mut &[u8],
+        _ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let slice = decode_len_delimited(buf)?;
+        value.clear();
+        value.extend_from_slice(slice);
+        Ok(())
+    }
+
+    /// Decodes a `bytes` field into `Option<Vec<u8>>`.
+    pub fn merge_optional(
+        wire_type: WireType,
+        value: &mut Option<Vec<u8>>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let mut v = Vec::new();
+        merge(wire_type, &mut v, buf, ctx)?;
+        *value = Some(v);
+        Ok(())
+    }
+
+    /// Appends a decoded `bytes` element into `values`.
+    pub fn merge_repeated(
+        wire_type: WireType,
+        values: &mut Vec<Vec<u8>>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let mut v = Vec::new();
+        merge(wire_type, &mut v, buf, ctx)?;
+        values.push(v);
+        Ok(())
+    }
+}
+
+// --- Enumeration fields ------------------------------------------------------
+
+/// Encoding helpers for Protocol Buffers `enum` fields implementing [`Enumeration`].
+pub mod enum_field {
+    use std::{
+        default::Default,
+        option::Option::{self, None, Some},
+        vec::Vec,
+    };
+
+    use super::{check_wire, dec_i32, enc_i32, len_i32};
+    use crate::{
+        error::Result,
+        message::Enumeration,
+        wire::{
+            DecodeContext, WireType, decode_len_delimited, encode_key, encode_varint,
+            encoded_len_varint, key_len,
+        },
+    };
+
+    /// Encodes a proto3 enum field (omitted when its wire number is `0`).
+    pub fn encode<E: Enumeration>(tag: u32, value: &E, buf: &mut Vec<u8>) {
+        let n = value.to_i32();
+        if n != 0 {
+            encode_key(tag, WireType::Varint, buf);
+            enc_i32(n, buf);
+        }
+    }
+
+    /// Encodes an enum field unconditionally.
+    pub fn encode_always<E: Enumeration>(tag: u32, value: &E, buf: &mut Vec<u8>) {
+        encode_key(tag, WireType::Varint, buf);
+        enc_i32(value.to_i32(), buf);
+    }
+
+    /// Encodes an `Option<E>` enum field.
+    pub fn encode_optional<E: Enumeration>(tag: u32, value: &Option<E>, buf: &mut Vec<u8>) {
+        if let Some(v) = value {
+            encode_always(tag, v, buf);
+        }
+    }
+
+    /// Encodes a packed repeated enum field.
+    pub fn encode_packed<E: Enumeration>(tag: u32, values: &[E], buf: &mut Vec<u8>) {
+        if values.is_empty() {
+            return;
+        }
+        let mut payload_len = 0usize;
+        for v in values.iter() {
+            payload_len += len_i32(v.to_i32());
+        }
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(payload_len as u64, buf);
+        for v in values.iter() {
+            enc_i32(v.to_i32(), buf);
+        }
+    }
+
+    /// Encodes an unpacked repeated enum field.
+    pub fn encode_repeated<E: Enumeration>(tag: u32, values: &[E], buf: &mut Vec<u8>) {
+        for v in values.iter() {
+            encode_always(tag, v, buf);
+        }
+    }
+
+    /// Returns the encoded length of a proto3 enum field.
+    pub fn encoded_len<E: Enumeration>(tag: u32, value: &E) -> usize {
+        let n = value.to_i32();
+        if n == 0 { 0 } else { key_len(tag) + len_i32(n) }
+    }
+
+    /// Returns the encoded length when written unconditionally.
+    pub fn encoded_len_always<E: Enumeration>(tag: u32, value: &E) -> usize {
+        key_len(tag) + len_i32(value.to_i32())
+    }
+
+    /// Returns the encoded length of an `Option<E>` enum field.
+    pub fn encoded_len_optional<E: Enumeration>(tag: u32, value: &Option<E>) -> usize {
+        match value {
+            Some(v) => encoded_len_always(tag, v),
+            None => 0,
+        }
+    }
+
+    /// Returns the encoded length of a packed repeated enum field.
+    pub fn encoded_len_packed<E: Enumeration>(tag: u32, values: &[E]) -> usize {
+        if values.is_empty() {
+            return 0;
+        }
+        let mut payload_len = 0usize;
+        for v in values.iter() {
+            payload_len += len_i32(v.to_i32());
+        }
+        key_len(tag) + encoded_len_varint(payload_len as u64) + payload_len
+    }
+
+    /// Returns the encoded length of an unpacked repeated enum field.
+    pub fn encoded_len_repeated<E: Enumeration>(tag: u32, values: &[E]) -> usize {
+        let klen = key_len(tag);
+        let mut total = 0usize;
+        for v in values.iter() {
+            total += klen + len_i32(v.to_i32());
+        }
+        total
+    }
+
+    /// Decodes an enum field; unknown numeric values leave `value` at its
+    /// default (proto3 open-enum behavior).
+    pub fn merge<E: Enumeration + Default>(
+        wire_type: WireType,
+        value: &mut E,
+        buf: &mut &[u8],
+        _ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::Varint, "varint", wire_type)?;
+        let raw = dec_i32(buf)?;
+        if let Some(e) = E::from_i32(raw) {
+            *value = e;
+        } else {
+            *value = E::default();
+        }
+        Ok(())
+    }
+
+    /// Decodes an optional enum field.
+    pub fn merge_optional<E: Enumeration>(
+        wire_type: WireType,
+        value: &mut Option<E>,
+        buf: &mut &[u8],
+        _ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::Varint, "varint", wire_type)?;
+        let raw = dec_i32(buf)?;
+        if let Some(e) = E::from_i32(raw) {
+            *value = Some(e);
+        }
+        Ok(())
+    }
+
+    /// Decodes packed or unpacked repeated enum values.
+    pub fn merge_repeated<E: Enumeration + Default>(
+        wire_type: WireType,
+        values: &mut Vec<E>,
+        buf: &mut &[u8],
+        _ctx: DecodeContext,
+    ) -> Result<()> {
+        if wire_type == WireType::LengthDelimited {
+            let mut packed = decode_len_delimited(buf)?;
+            while !packed.is_empty() {
+                let raw = dec_i32(&mut packed)?;
+                values.push(E::from_i32(raw).unwrap_or_default());
+            }
+            Ok(())
+        } else {
+            check_wire(WireType::Varint, "varint", wire_type)?;
+            let raw = dec_i32(buf)?;
+            values.push(E::from_i32(raw).unwrap_or_default());
+            Ok(())
+        }
+    }
+}
+
+// --- Embedded message fields -------------------------------------------------
+
+/// Encoding helpers for embedded [`Message`] fields.
+pub mod message {
+    use std::{
+        boxed::Box,
+        option::Option::{self, None, Some},
+        vec::Vec,
+    };
+
+    use super::check_wire;
+    use crate::{
+        error::Result,
+        message::Message,
+        wire::{
+            DecodeContext, WireType, decode_len_delimited, encode_key, encode_varint,
+            encoded_len_varint, key_len,
+        },
+    };
+
+    /// Encodes an embedded message unconditionally.
+    pub fn encode<M: Message>(tag: u32, msg: &M, buf: &mut Vec<u8>) {
+        let len = msg.encoded_len();
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(len as u64, buf);
+        msg.encode_raw(buf);
+    }
+
+    /// Encodes an optional embedded message (`Option<M>`).
+    pub fn encode_optional<M: Message>(tag: u32, msg: &Option<M>, buf: &mut Vec<u8>) {
+        if let Some(m) = msg {
+            encode(tag, m, buf);
+        }
+    }
+
+    /// Encodes a boxed optional embedded message (`Option<Box<M>>`), used for
+    /// recursive message definitions.
+    pub fn encode_boxed<M: Message>(tag: u32, msg: &Option<Box<M>>, buf: &mut Vec<u8>) {
+        if let Some(m) = msg {
+            encode(tag, &**m, buf);
+        }
+    }
+
+    /// Encodes a repeated embedded message field.
+    pub fn encode_repeated<M: Message>(tag: u32, msgs: &[M], buf: &mut Vec<u8>) {
+        for m in msgs.iter() {
+            encode(tag, m, buf);
+        }
+    }
+
+    /// Returns the encoded length of an embedded message field.
+    pub fn encoded_len<M: Message>(tag: u32, msg: &M) -> usize {
+        let len = msg.encoded_len();
+        key_len(tag) + encoded_len_varint(len as u64) + len
+    }
+
+    /// Returns the encoded length of an `Option<M>` field.
+    pub fn encoded_len_optional<M: Message>(tag: u32, msg: &Option<M>) -> usize {
+        match msg {
+            Some(m) => encoded_len(tag, m),
+            None => 0,
+        }
+    }
+
+    /// Returns the encoded length of an `Option<Box<M>>` field.
+    pub fn encoded_len_boxed<M: Message>(tag: u32, msg: &Option<Box<M>>) -> usize {
+        match msg {
+            Some(m) => encoded_len(tag, &**m),
+            None => 0,
+        }
+    }
+
+    /// Returns the encoded length of a repeated message field.
+    pub fn encoded_len_repeated<M: Message>(tag: u32, msgs: &[M]) -> usize {
+        let mut total = 0usize;
+        for m in msgs.iter() {
+            total += encoded_len(tag, m);
+        }
+        total
+    }
+
+    /// Merges a length-delimited embedded message into `msg`, decrementing
+    /// `ctx`'s recursion budget.
+    pub fn merge<M: Message>(
+        wire_type: WireType,
+        msg: &mut M,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let inner_ctx = ctx.enter()?;
+        let slice = decode_len_delimited(buf)?;
+        msg.merge_with_ctx(slice, inner_ctx)
+    }
+
+    /// Merges an optional embedded message, preserving merge semantics when
+    /// the same message tag appears multiple times.
+    pub fn merge_optional<M: Message>(
+        wire_type: WireType,
+        msg: &mut Option<M>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let inner_ctx = ctx.enter()?;
+        let slice = decode_len_delimited(buf)?;
+        if msg.is_none() {
+            *msg = Some(M::default());
+        }
+        msg.as_mut().unwrap().merge_with_ctx(slice, inner_ctx)
+    }
+
+    /// Merges a boxed optional embedded message (`Option<Box<M>>`).
+    pub fn merge_boxed<M: Message>(
+        wire_type: WireType,
+        msg: &mut Option<Box<M>>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let inner_ctx = ctx.enter()?;
+        let slice = decode_len_delimited(buf)?;
+        if msg.is_none() {
+            *msg = Some(Box::new(M::default()));
+        }
+        (&mut **msg.as_mut().unwrap()).merge_with_ctx(slice, inner_ctx)
+    }
+
+    /// Decodes a new embedded message and appends it to `msgs`.
+    pub fn merge_repeated<M: Message>(
+        wire_type: WireType,
+        msgs: &mut Vec<M>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        let mut m = M::default();
+        merge(wire_type, &mut m, buf, ctx)?;
+        msgs.push(m);
+        Ok(())
+    }
+}
+
+// --- Map fields --------------------------------------------------------------
+
+/// Encoding helpers for Protocol Buffers `map<K, V>` fields stored in
+/// `HashMap` or `BTreeMap`.
+pub mod map {
+    use std::{
+        cmp::{Eq, Ord},
+        collections::{BTreeMap, HashMap},
+        default::Default,
+        hash::Hash,
+        vec::Vec,
+    };
+
+    use super::check_wire;
+    use crate::{
+        error::Result,
+        wire::{
+            DecodeContext, WireType, decode_key, decode_len_delimited, encode_key, encode_varint,
+            encoded_len_varint, key_len, skip_field,
+        },
+    };
+
+    /// Encodes a `HashMap<K, V>` as repeated synthetic `{1: key, 2: value}` entries.
+    pub fn encode_hashmap<K, V>(
+        tag: u32,
+        map: &HashMap<K, V>,
+        key_enc: fn(u32, &K, &mut Vec<u8>),
+        key_len_fn: fn(u32, &K) -> usize,
+        val_enc: fn(u32, &V, &mut Vec<u8>),
+        val_len_fn: fn(u32, &V) -> usize,
+        buf: &mut Vec<u8>,
+    ) {
+        for (k, v) in map.iter() {
+            let entry_len = key_len_fn(1, k) + val_len_fn(2, v);
+            encode_key(tag, WireType::LengthDelimited, &mut *buf);
+            encode_varint(entry_len as u64, &mut *buf);
+            key_enc(1, k, &mut *buf);
+            val_enc(2, v, &mut *buf);
+        }
+    }
+
+    /// Returns the encoded length of a `HashMap<K, V>`.
+    pub fn encoded_len_hashmap<K, V>(
+        tag: u32,
+        map: &HashMap<K, V>,
+        key_len_fn: fn(u32, &K) -> usize,
+        val_len_fn: fn(u32, &V) -> usize,
+    ) -> usize {
+        let klen = key_len(tag);
+        let mut total = 0usize;
+        for (k, v) in map.iter() {
+            let entry_len = key_len_fn(1, k) + val_len_fn(2, v);
+            total += klen + encoded_len_varint(entry_len as u64) + entry_len;
+        }
+        total
+    }
+
+    /// Decodes a single map entry wire message and inserts it into `map`.
+    pub fn merge_hashmap<K: Eq + Hash + Default, V: Default>(
+        wire_type: WireType,
+        map: &mut HashMap<K, V>,
+        key_merge: fn(WireType, &mut K, &mut &[u8], DecodeContext) -> Result<()>,
+        val_merge: fn(WireType, &mut V, &mut &[u8], DecodeContext) -> Result<()>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let inner_ctx = ctx.enter()?;
+        let mut slice = decode_len_delimited(buf)?;
+        let mut k = K::default();
+        let mut v = V::default();
+        while !slice.is_empty() {
+            let (entry_tag, entry_wt) = decode_key(&mut slice)?;
+            match entry_tag {
+                1 => key_merge(entry_wt, &mut k, &mut slice, inner_ctx)?,
+                2 => val_merge(entry_wt, &mut v, &mut slice, inner_ctx)?,
+                _ => skip_field(entry_wt, entry_tag, &mut slice, inner_ctx)?,
+            }
+        }
+        map.insert(k, v);
+        Ok(())
+    }
+
+    /// Encodes a `BTreeMap<K, V>` deterministically in sorted key order.
+    pub fn encode_btreemap<K, V>(
+        tag: u32,
+        map: &BTreeMap<K, V>,
+        key_enc: fn(u32, &K, &mut Vec<u8>),
+        key_len_fn: fn(u32, &K) -> usize,
+        val_enc: fn(u32, &V, &mut Vec<u8>),
+        val_len_fn: fn(u32, &V) -> usize,
+        buf: &mut Vec<u8>,
+    ) {
+        for (k, v) in map.iter() {
+            let entry_len = key_len_fn(1, k) + val_len_fn(2, v);
+            encode_key(tag, WireType::LengthDelimited, &mut *buf);
+            encode_varint(entry_len as u64, &mut *buf);
+            key_enc(1, k, &mut *buf);
+            val_enc(2, v, &mut *buf);
+        }
+    }
+
+    /// Returns the encoded length of a `BTreeMap<K, V>`.
+    pub fn encoded_len_btreemap<K, V>(
+        tag: u32,
+        map: &BTreeMap<K, V>,
+        key_len_fn: fn(u32, &K) -> usize,
+        val_len_fn: fn(u32, &V) -> usize,
+    ) -> usize {
+        let klen = key_len(tag);
+        let mut total = 0usize;
+        for (k, v) in map.iter() {
+            let entry_len = key_len_fn(1, k) + val_len_fn(2, v);
+            total += klen + encoded_len_varint(entry_len as u64) + entry_len;
+        }
+        total
+    }
+
+    /// Decodes a single map entry wire message and inserts it into `map`.
+    pub fn merge_btreemap<K: Ord + Default, V: Default>(
+        wire_type: WireType,
+        map: &mut BTreeMap<K, V>,
+        key_merge: fn(WireType, &mut K, &mut &[u8], DecodeContext) -> Result<()>,
+        val_merge: fn(WireType, &mut V, &mut &[u8], DecodeContext) -> Result<()>,
+        buf: &mut &[u8],
+        ctx: DecodeContext,
+    ) -> Result<()> {
+        check_wire(WireType::LengthDelimited, "length-delimited", wire_type)?;
+        let inner_ctx = ctx.enter()?;
+        let mut slice = decode_len_delimited(buf)?;
+        let mut k = K::default();
+        let mut v = V::default();
+        while !slice.is_empty() {
+            let (entry_tag, entry_wt) = decode_key(&mut slice)?;
+            match entry_tag {
+                1 => key_merge(entry_wt, &mut k, &mut slice, inner_ctx)?,
+                2 => val_merge(entry_wt, &mut v, &mut slice, inner_ctx)?,
+                _ => skip_field(entry_wt, entry_tag, &mut slice, inner_ctx)?,
+            }
+        }
+        map.insert(k, v);
+        Ok(())
+    }
+}

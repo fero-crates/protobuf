@@ -1,0 +1,203 @@
+#![deny(missing_docs)]
+
+//! Pure-Fero Protocol Buffers (`proto2` and `proto3`): binary wire codec,
+//! `#[derive(Message, Oneof, Enumeration)]` macros, Well-Known Types,
+//! `.proto` schema parser, [`DynamicMessage`](dynamic::DynamicMessage),
+//! `build.fr` `.fr` code generator, and Proto3 JSON (ProtoJSON).
+//!
+//! No external `protoc` binary is required: you can either derive [`Message`]
+//! directly on hand-written Fero structs (**code-first**) or compile `.proto`
+//! files into `.fr` modules via `build.fr` / [`codegen`] (**schema-first**).
+//!
+//! # Quick Start (Code-First)
+//!
+//! ```
+//! use protobuf::prelude::*;
+//!
+//! #[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+//! enum Role {
+//!     #[default]
+//!     Unknown = 0,
+//!     Admin = 1,
+//!     Member = 2,
+//! }
+//!
+//! #[derive(Message, Default, Debug, PartialEq)]
+//! struct User {
+//!     #[proto(tag = 1)]
+//!     id: u64,
+//!     #[proto(tag = 2)]
+//!     name: String,
+//!     #[proto(tag = 3, enumeration)]
+//!     role: Role,
+//!     #[proto(tag = 4)]
+//!     tags: Vec<String>,
+//! }
+//!
+//! let user = User {
+//!     id: 42,
+//!     name: "Alice".to_string(),
+//!     role: Role::Admin,
+//!     tags: vec!["core".to_string(), "fero".to_string()],
+//! };
+//!
+//! let bytes = user.encode_to_vec();
+//! let decoded = User::decode(bytes.as_slice()).unwrap();
+//! assert_eq!(decoded, user);
+//! ```
+//!
+//! # Schema-First (`build.fr` + `$OUT_DIR`)
+//!
+//! With the `codegen` feature enabled (default), invoke [`codegen::Config`]
+//! from `build.fr` to compile `.proto` files into `$OUT_DIR` and mount them
+//! with `#[path = "$OUT_DIR/<package>.fr"] mod ...;` (see [`codegen`] for a
+//! full `build.fr` example).
+//!
+//! # Feature Flags
+//!
+//! - `schema` *(default)*: Enables the pure-Fero `.proto` parser, [`schema::FileDescriptorSet`]
+//!   (also supporting `protoc` binary descriptor sets), and [`dynamic::DynamicMessage`].
+//! - `codegen` *(default, implies `schema`)*: Enables [`codegen::Config`] for generating `.fr`
+//!   source modules from `.proto` files or descriptor sets.
+//! - `json`: Enables Proto3 canonical JSON (`proto_json`, requires `schema`).
+//! - `serde`: Enables `serde` `Serialize` / `Deserialize` for Well-Known Types.
+//! - `chrono`: Enables conversions between [`wkt::Timestamp`] and `chrono::DateTime<chrono::Utc>`.
+
+#[cfg(feature = "codegen")]
+pub mod codegen;
+#[doc(hidden)]
+pub mod derive;
+#[cfg(feature = "schema")]
+pub mod dynamic;
+pub mod encoding;
+mod error;
+mod message;
+#[cfg(all(feature = "schema", feature = "json"))]
+pub mod proto_json;
+#[cfg(feature = "schema")]
+pub mod schema;
+#[cfg(feature = "serde")]
+mod serde_impl;
+pub mod wire;
+pub mod wkt;
+
+pub use self::{
+    derive::{Enumeration, Message, Oneof},
+    error::{Error, ErrorKind, Result},
+    message::{Enumeration, Message, Oneof},
+    wire::{DecodeContext, UnknownField, UnknownFields, UnknownValue, WireType},
+};
+
+/// Curated imports for everyday Protocol Buffers usage.
+pub mod prelude {
+    pub use crate::{Enumeration, Error, Message, Oneof, Result, UnknownFields, wkt};
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ErrorKind,
+        wire::{
+            DecodeContext, UnknownFields, WireType, decode_fixed32, decode_fixed64, decode_key,
+            decode_varint, encode_fixed32, encode_fixed64, encode_key, encode_varint,
+            encoded_len_varint, is_valid_tag, key_len, skip_field,
+        },
+        wkt::{Duration, Timestamp},
+    };
+
+    #[test]
+    fn varint_and_key_lengths_match_encoded_bytes() {
+        let samples: [u64; 8] = [0, 1, 127, 128, 16_383, 16_384, u32::MAX as u64, u64::MAX];
+        for &v in samples.iter() {
+            let mut buf = Vec::new();
+            encode_varint(v, &mut buf);
+            assert_eq!(buf.len(), encoded_len_varint(v));
+            let mut slice = buf.as_slice();
+            assert_eq!(decode_varint(&mut slice).unwrap(), v);
+            assert!(slice.is_empty());
+        }
+
+        for &tag in [1u32, 15, 16, 2047, 2048, 536_870_911].iter() {
+            assert!(is_valid_tag(tag));
+            let mut buf = Vec::new();
+            encode_key(tag, WireType::Varint, &mut buf);
+            assert_eq!(buf.len(), key_len(tag));
+            let mut slice = buf.as_slice();
+            assert_eq!(decode_key(&mut slice).unwrap(), (tag, WireType::Varint));
+        }
+        assert!(!is_valid_tag(0));
+        assert!(!is_valid_tag(19_000));
+        assert!(!is_valid_tag(19_999));
+        assert!(!is_valid_tag(536_870_912));
+    }
+
+    #[test]
+    fn fixed_and_legacy_group_skip_and_capture() {
+        let mut buf = Vec::new();
+        encode_fixed32(0x1234_5678, &mut buf);
+        encode_fixed64(0x0102_0304_0506_0708, &mut buf);
+        let mut s = buf.as_slice();
+        assert_eq!(decode_fixed32(&mut s).unwrap(), 0x1234_5678);
+        assert_eq!(decode_fixed64(&mut s).unwrap(), 0x0102_0304_0506_0708);
+
+        // Legacy proto2 group: StartGroup(3), field 1 = 42, EndGroup(3)
+        let mut grp = Vec::new();
+        encode_key(3, WireType::StartGroup, &mut grp);
+        encode_key(1, WireType::Varint, &mut grp);
+        encode_varint(42, &mut grp);
+        encode_key(3, WireType::EndGroup, &mut grp);
+
+        let mut gs = grp.as_slice();
+        let (t, wt) = decode_key(&mut gs).unwrap();
+        skip_field(wt, t, &mut gs, DecodeContext::new()).unwrap();
+        assert!(gs.is_empty());
+
+        let mut uf = UnknownFields::new();
+        let mut gs2 = grp.as_slice();
+        let (t2, wt2) = decode_key(&mut gs2).unwrap();
+        uf.merge_field(t2, wt2, &mut gs2, DecodeContext::new())
+            .unwrap();
+        let mut re = Vec::new();
+        uf.encode(&mut re);
+        assert_eq!(re, grp);
+        assert_eq!(uf.encoded_len(), grp.len());
+
+        // Mismatched group end tag fails
+        let mut bad = Vec::new();
+        encode_key(3, WireType::StartGroup, &mut bad);
+        encode_key(4, WireType::EndGroup, &mut bad);
+        let mut bs = bad.as_slice();
+        let (bt, bwt) = decode_key(&mut bs).unwrap();
+        assert_eq!(
+            skip_field(bwt, bt, &mut bs, DecodeContext::new()).unwrap_err().kind(),
+            ErrorKind::UnmatchedGroup
+        );
+    }
+
+    #[test]
+    fn wkt_validation_edge_cases() {
+        assert!(Timestamp::new(0, -1).is_err());
+        assert!(Timestamp::new(0, 1_000_000_000).is_err());
+        assert!(Duration::new(1, -1).is_err());
+        assert!(Duration::new(-1, 1).is_err());
+        assert_eq!(
+            Timestamp::from_unix_secs(0).to_rfc3339(),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            Timestamp::from_rfc3339("1970-01-01T00:00:00Z").unwrap(),
+            Timestamp::from_unix_secs(0)
+        );
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn schema_case_converters() {
+        use crate::schema::{pascal_to_snake, snake_to_camel, snake_to_pascal};
+
+        assert_eq!(snake_to_camel("user_display_name"), "userDisplayName");
+        assert_eq!(snake_to_pascal("user_display_name"), "UserDisplayName");
+        assert_eq!(pascal_to_snake("HTTPServer"), "http_server");
+        assert_eq!(pascal_to_snake("UserProfile"), "user_profile");
+    }
+}

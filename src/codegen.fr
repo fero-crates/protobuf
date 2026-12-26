@@ -1,0 +1,1310 @@
+//! Pure-Fero `.proto` to `.fr` source code generator.
+//!
+//! Designed for both **build-time automatic generation** in `build.fr` (using
+//! `FERO_OUT_DIR` and `#[path = "$OUT_DIR/..."] mod ...;`) and **offline CLI
+//! generation** via `protobuf-gen`.
+//!
+//! # Build Script Example (`build.fr`)
+//!
+//! ```fero,no_run
+//! fn main() {
+//!     protobuf::codegen::Config::new()
+//!         .include_dir("proto")
+//!         .compile(&["proto/user.proto"])
+//!         .unwrap();
+//! }
+//! ```
+//!
+//! Then include the generated module in `src/lib.fr`:
+//!
+//! ```ignore
+//! #[path = "$OUT_DIR/user.fr"]
+//! pub mod user;
+//! ```
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fmt, fs,
+    option::Option::{self, None, Some},
+    path::Path,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use crate::{
+    dynamic::map_entry_descriptor,
+    error::{Error, Result},
+    schema::{
+        EnumDescriptor, FieldDescriptor, FieldLabel, FieldType, FileDescriptor, FileDescriptorSet,
+        MessageDescriptor, Syntax, pascal_to_snake, snake_to_pascal,
+    },
+};
+
+/// Configuration builder for `.proto` to `.fr` code generation.
+#[derive(Clone, Debug)]
+pub struct Config {
+    include_dirs: Vec<String>,
+    out_dir: Option<String>,
+    emit_rerun: Option<bool>,
+    derive_serde: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config::new()
+    }
+}
+
+impl Config {
+    /// Creates a new codegen configuration with default settings.
+    pub fn new() -> Config {
+        Config {
+            include_dirs: Vec::new(),
+            out_dir: None,
+            emit_rerun: None,
+            derive_serde: false,
+        }
+    }
+
+    /// Adds a directory searched when resolving `.proto` `import` paths.
+    pub fn include_dir(&mut self, dir: &str) -> &mut Config {
+        self.include_dirs.push(dir.to_string());
+        self
+    }
+
+    /// Adds multiple include directories.
+    pub fn include_dirs(&mut self, dirs: &[&str]) -> &mut Config {
+        for &d in dirs.iter() {
+            self.include_dirs.push(d.to_string());
+        }
+        self
+    }
+
+    /// Sets the output directory where generated `.fr` files will be written.
+    ///
+    /// When omitted, defaults to the `FERO_OUT_DIR` environment variable set
+    /// by `build.fr`.
+    pub fn out_dir(&mut self, dir: &str) -> &mut Config {
+        self.out_dir = Some(dir.to_string());
+        self
+    }
+
+    /// Controls whether `fero:rerun-if-changed=<path>` directives are printed
+    /// to stdout. Defaults to `true` when `FERO_OUT_DIR` is set.
+    pub fn emit_rerun_if_changed(&mut self, emit: bool) -> &mut Config {
+        self.emit_rerun = Some(emit);
+        self
+    }
+
+    /// Adds `#[derive(serde::Serialize, serde::Deserialize)]` to generated
+    /// structs and enums.
+    pub fn derive_serde(&mut self, enable: bool) -> &mut Config {
+        self.derive_serde = enable;
+        self
+    }
+
+    /// Parses the given `.proto` files (and any transitive imports), generates
+    /// `.fr` modules into `out_dir`, and returns the written file paths.
+    pub fn compile(&self, proto_files: &[&str]) -> Result<Vec<String>> {
+        let inc_refs: Vec<&str> = self.include_dirs.iter().map(|s| s.as_str()).collect();
+        let (set, loaded_paths) =
+            FileDescriptorSet::from_proto_files(inc_refs.as_slice(), proto_files)?;
+
+        let emit_rerun = match self.emit_rerun {
+            Some(v) => v,
+            None => env::var("FERO_OUT_DIR").is_ok(),
+        };
+        if emit_rerun {
+            for p in loaded_paths.iter() {
+                println!("fero:rerun-if-changed={}", p);
+            }
+        }
+
+        self.write_descriptor_set(&set)
+    }
+
+    /// Generates `.fr` modules from a pre-compiled binary
+    /// `google.protobuf.FileDescriptorSet` (produced by `protoc` or `buf`).
+    pub fn compile_descriptor_set(&self, descriptor_bytes: &[u8]) -> Result<Vec<String>> {
+        let set = FileDescriptorSet::from_descriptor_set_bytes(descriptor_bytes)?;
+        self.write_descriptor_set(&set)
+    }
+
+    /// Generates `.fr` source strings in memory keyed by output filename (for
+    /// example, `"acme_user.fr"`).
+    pub fn generate_to_string(&self, set: &FileDescriptorSet) -> Result<BTreeMap<String, String>> {
+        let mut by_output: BTreeMap<String, Vec<&FileDescriptor>> = BTreeMap::new();
+        // Map every type's full_name -> (output_module_stem, owning_package)
+        let mut type_owners: HashMap<String, (String, String)> = HashMap::new();
+
+        for f in set.files.iter() {
+            if f.package.as_str() == "google.protobuf" {
+                continue;
+            }
+            let out_mod = output_module_stem(f);
+            let out_name = format!("{}.fr", out_mod);
+            for e in f.enums.iter() {
+                type_owners.insert(e.full_name.clone(), (out_mod.clone(), f.package.clone()));
+            }
+            for m in f.messages.iter() {
+                register_owners(m, out_mod.as_str(), f.package.as_str(), &mut type_owners);
+            }
+            by_output.entry(out_name).or_default().push(f);
+        }
+
+        let mut result = BTreeMap::new();
+        for (filename, files) in by_output.iter() {
+            let current_mod = filename
+                .strip_suffix(".fr")
+                .unwrap_or_else(|| filename.as_str());
+            let mut out = String::new();
+            out.push_str("// @generated by protobuf::codegen — do not edit by hand.\n");
+            // Generated modules may be mounted privately (e.g. inside a binary crate)
+            // and consumers often use only a subset of generated messages/variants.
+            out.push_str("#![allow(unreachable_pub, dead_code)]\n\n");
+            for &f in files.iter() {
+                let mut ctx = EmitCtx {
+                    set,
+                    syntax: f.syntax,
+                    derive_serde: self.derive_serde,
+                    current_mod,
+                    type_owners: &type_owners,
+                };
+                for e in f.enums.iter() {
+                    emit_enum(&ctx, e, 0, &mut out);
+                }
+                for m in f.messages.iter() {
+                    emit_message(&mut ctx, m, 0, &mut out)?;
+                }
+            }
+            result.insert(filename.clone(), out);
+        }
+        Ok(result)
+    }
+
+    fn write_descriptor_set(&self, set: &FileDescriptorSet) -> Result<Vec<String>> {
+        let out_dir = match &self.out_dir {
+            Some(d) => d.clone(),
+            None => match env::var("FERO_OUT_DIR") {
+                Ok(d) => d,
+                Err(_) => {
+                    return Err(Error::schema(
+                        "codegen output directory not set (call Config::out_dir or run inside build.fr)"
+                            .to_string(),
+                    ));
+                }
+            },
+        };
+        fs::create_dir_all(out_dir.as_str()).map_err(Error::io)?;
+        let generated = self.generate_to_string(set)?;
+        let mut written = Vec::new();
+        for (filename, content) in generated.iter() {
+            let path = format!("{}/{}", out_dir.trim_end_matches('/'), filename);
+            fs::write(path.as_str(), content.as_bytes()).map_err(Error::io)?;
+            written.push(path);
+        }
+        Ok(written)
+    }
+}
+
+struct EmitCtx<'a> {
+    set: &'a FileDescriptorSet,
+    syntax: Syntax,
+    derive_serde: bool,
+    current_mod: &'a str,
+    type_owners: &'a HashMap<String, (String, String)>,
+}
+
+fn register_owners(
+    m: &MessageDescriptor,
+    out_mod: &str,
+    pkg: &str,
+    owners: &mut HashMap<String, (String, String)>,
+) {
+    owners.insert(m.full_name.clone(), (out_mod.to_string(), pkg.to_string()));
+    for e in m.nested_enums.iter() {
+        owners.insert(e.full_name.clone(), (out_mod.to_string(), pkg.to_string()));
+    }
+    for sub in m.nested_messages.iter() {
+        register_owners(sub, out_mod, pkg, owners);
+    }
+}
+
+fn output_module_stem(f: &FileDescriptor) -> String {
+    if !f.package.is_empty() {
+        sanitize_ident(f.package.replace(".", "_").as_str())
+    } else {
+        let stem = Path::new(f.name.as_str())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("generated");
+        sanitize_ident(stem)
+    }
+}
+
+fn indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+fn emit_doc(out: &mut String, doc: &str, fallback: &str, depth: usize) {
+    let text = if doc.trim().is_empty() {
+        fallback
+    } else {
+        doc.trim()
+    };
+    for line in text.lines() {
+        indent(out, depth);
+        if line.is_empty() {
+            out.push_str("///\n");
+        } else {
+            // Prevent arbitrary fenced code blocks in .proto comments from
+            // being executed as Fero doctests.
+            let safe = line.replace("```", "~~~");
+            out.push_str("/// ");
+            out.push_str(safe.as_str());
+            out.push('\n');
+        }
+    }
+}
+
+fn sanitize_ident(name: &str) -> String {
+    let clean = name.replace("-", "_");
+    if clean.is_empty() {
+        return "_unnamed".to_string();
+    }
+    let first = clean.as_bytes()[0];
+    if first >= b'0' && first <= b'9' {
+        return format!("V{}", clean);
+    }
+    match clean.as_str() {
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+        | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop"
+        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self"
+        | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
+        | "where" | "while" => format!("{}_", clean),
+        _ => clean,
+    }
+}
+
+fn enum_variant_ident(enum_name: &str, value_name: &str) -> String {
+    let prefix = format!("{}_", pascal_to_snake(enum_name).to_uppercase());
+    let stripped = if value_name.starts_with(prefix.as_str())
+        && value_name.len() > prefix.len()
+        && !value_name.as_bytes()[prefix.len()].is_ascii_digit()
+    {
+        &value_name[prefix.len()..]
+    } else {
+        value_name
+    };
+    let lower = stripped.to_lowercase();
+    let pascal = snake_to_pascal(lower.as_str());
+    if pascal.is_empty() || pascal.as_bytes()[0].is_ascii_digit() {
+        let full_pascal = snake_to_pascal(value_name.to_lowercase().as_str());
+        sanitize_ident(full_pascal.as_str())
+    } else {
+        sanitize_ident(pascal.as_str())
+    }
+}
+
+fn unique_ident(base: String, used: &mut HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{}_{}", base, n);
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn emit_enum(ctx: &EmitCtx, e: &EnumDescriptor, depth: usize, out: &mut String) {
+    let ename = sanitize_ident(e.name.as_str());
+    emit_doc(
+        out,
+        e.doc.as_str(),
+        format!("Generated Protobuf enum `{}`.", e.full_name).as_str(),
+        depth,
+    );
+
+    // Separate primary variants from allow_alias duplicates (same numeric value).
+    let mut seen_numbers: HashMap<i32, String> = HashMap::new();
+    let mut used_idents: HashSet<String> = HashSet::new();
+    let mut primary: Vec<(&crate::schema::EnumValueDescriptor, String)> = Vec::new();
+    let mut aliases: Vec<(&crate::schema::EnumValueDescriptor, String, String)> = Vec::new();
+
+    for v in e.values.iter() {
+        let raw_ident = enum_variant_ident(e.name.as_str(), v.name.as_str());
+        let ident = unique_ident(raw_ident, &mut used_idents);
+        if let Some(primary_ident) = seen_numbers.get(&v.number) {
+            aliases.push((v, ident, primary_ident.clone()));
+        } else {
+            seen_numbers.insert(v.number, ident.clone());
+            primary.push((v, ident));
+        }
+    }
+
+    let has_values = !primary.is_empty();
+    indent(out, depth);
+    if ctx.derive_serde {
+        if has_values {
+            out.push_str("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize)]\n");
+        } else {
+            out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize)]\n");
+        }
+    } else if has_values {
+        out.push_str("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]\n");
+    } else {
+        out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n");
+    }
+    indent(out, depth);
+    let _ = fmt::write(out, format_args!("pub enum {} {{\n", ename));
+
+    // Proto2 default is always the first declared value; proto3 default is value 0.
+    let mut default_idx = 0usize;
+    if ctx.syntax == Syntax::Proto3 {
+        for (i, (v, _)) in primary.iter().enumerate() {
+            if v.number == 0 {
+                default_idx = i;
+                break;
+            }
+        }
+    }
+
+    for (i, (v, vident)) in primary.iter().enumerate() {
+        emit_doc(
+            out,
+            v.doc.as_str(),
+            format!("Protobuf enum value `{}` (`{}`).", v.name, v.number).as_str(),
+            depth + 1,
+        );
+        if i == default_idx {
+            indent(out, depth + 1);
+            out.push_str("#[default]\n");
+        }
+        indent(out, depth + 1);
+        let _ = fmt::write(out, format_args!("{} = {},\n", vident, v.number));
+    }
+    indent(out, depth);
+    out.push_str("}\n\n");
+
+    // Emit associated constants for allow_alias variants.
+    if !aliases.is_empty() {
+        indent(out, depth);
+        let _ = fmt::write(out, format_args!("impl {} {{\n", ename));
+        for (v, alias_ident, target_ident) in aliases.iter() {
+            emit_doc(
+                out,
+                v.doc.as_str(),
+                format!("Protobuf enum alias `{}` for [`{}::{}`].", v.name, ename, target_ident)
+                    .as_str(),
+                depth + 1,
+            );
+            indent(out, depth + 1);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "pub const {}: {} = {}::{};\n",
+                    pascal_to_snake(alias_ident.as_str()).to_uppercase(),
+                    ename,
+                    ename,
+                    target_ident
+                ),
+            );
+        }
+        indent(out, depth);
+        out.push_str("}\n\n");
+    }
+
+    // impl ::protobuf::Enumeration
+    indent(out, depth);
+    let _ = fmt::write(
+        out,
+        format_args!("impl ::protobuf::Enumeration for {} {{\n", ename),
+    );
+
+    indent(out, depth + 1);
+    out.push_str("fn to_i32(self) -> i32 {\n");
+    indent(out, depth + 2);
+    out.push_str("match self {\n");
+    for (v, vident) in primary.iter() {
+        indent(out, depth + 3);
+        let _ = fmt::write(
+            out,
+            format_args!("{}::{} => {}i32,\n", ename, vident, v.number),
+        );
+    }
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    indent(out, depth + 1);
+    out.push_str("fn from_i32(value: i32) -> ::std::option::Option<Self> {\n");
+    indent(out, depth + 2);
+    out.push_str("match value {\n");
+    for (v, vident) in primary.iter() {
+        indent(out, depth + 3);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "{}i32 => ::std::option::Option::Some({}::{}),\n",
+                v.number, ename, vident
+            ),
+        );
+    }
+    indent(out, depth + 3);
+    out.push_str("_ => ::std::option::Option::None,\n");
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    indent(out, depth + 1);
+    out.push_str("fn as_str_name(self) -> &'static str {\n");
+    indent(out, depth + 2);
+    out.push_str("match self {\n");
+    for (v, vident) in primary.iter() {
+        indent(out, depth + 3);
+        let _ = fmt::write(
+            out,
+            format_args!("{}::{} => \"{}\",\n", ename, vident, v.name),
+        );
+    }
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    indent(out, depth + 1);
+    out.push_str("fn from_str_name(name: &str) -> ::std::option::Option<Self> {\n");
+    indent(out, depth + 2);
+    out.push_str("match name {\n");
+    for (v, vident) in primary.iter() {
+        indent(out, depth + 3);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "\"{}\" => ::std::option::Option::Some({}::{}),\n",
+                v.name, ename, vident
+            ),
+        );
+    }
+    for (v, _, target_ident) in aliases.iter() {
+        indent(out, depth + 3);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "\"{}\" => ::std::option::Option::Some({}::{}),\n",
+                v.name, ename, target_ident
+            ),
+        );
+    }
+    indent(out, depth + 3);
+    out.push_str("_ => ::std::option::Option::None,\n");
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n");
+
+    indent(out, depth);
+    out.push_str("}\n\n");
+}
+
+fn wkt_fero_path(full_name: &str) -> Option<&'static str> {
+    match full_name {
+        ".google.protobuf.Timestamp" => Some("::protobuf::wkt::Timestamp"),
+        ".google.protobuf.Duration" => Some("::protobuf::wkt::Duration"),
+        ".google.protobuf.Any" => Some("::protobuf::wkt::Any"),
+        ".google.protobuf.Empty" => Some("::protobuf::wkt::Empty"),
+        ".google.protobuf.FieldMask" => Some("::protobuf::wkt::FieldMask"),
+        ".google.protobuf.Struct" => Some("::protobuf::wkt::Struct"),
+        ".google.protobuf.Value" => Some("::protobuf::wkt::Value"),
+        ".google.protobuf.ListValue" => Some("::protobuf::wkt::ListValue"),
+        ".google.protobuf.DoubleValue" => Some("::protobuf::wkt::DoubleValue"),
+        ".google.protobuf.FloatValue" => Some("::protobuf::wkt::FloatValue"),
+        ".google.protobuf.Int64Value" => Some("::protobuf::wkt::Int64Value"),
+        ".google.protobuf.UInt64Value" => Some("::protobuf::wkt::UInt64Value"),
+        ".google.protobuf.Int32Value" => Some("::protobuf::wkt::Int32Value"),
+        ".google.protobuf.UInt32Value" => Some("::protobuf::wkt::UInt32Value"),
+        ".google.protobuf.BoolValue" => Some("::protobuf::wkt::BoolValue"),
+        ".google.protobuf.StringValue" => Some("::protobuf::wkt::StringValue"),
+        ".google.protobuf.BytesValue" => Some("::protobuf::wkt::BytesValue"),
+        _ => None,
+    }
+}
+
+fn resolve_fero_type_path(ctx: &EmitCtx, full_name: &str, depth: usize) -> String {
+    if let Some(wkt) = wkt_fero_path(full_name) {
+        return wkt.to_string();
+    }
+    let trimmed = full_name.trim_start_matches('.');
+    let (owner_mod, owner_pkg) = match ctx.type_owners.get(full_name) {
+        Some((m, p)) => (m.as_str(), p.as_str()),
+        None => (ctx.current_mod, ""),
+    };
+    let rel = if !owner_pkg.is_empty() {
+        let pkg_dot = format!("{}.", owner_pkg);
+        trimmed.strip_prefix(pkg_dot.as_str()).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let parts: Vec<&str> = rel.split('.').collect();
+    let mut segs = Vec::new();
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() {
+            segs.push(sanitize_ident(pascal_to_snake(parts[i]).as_str()));
+        } else {
+            segs.push(sanitize_ident(parts[i]));
+        }
+    }
+
+    let mut prefix = String::new();
+    if owner_mod == ctx.current_mod {
+        for _ in 0..depth {
+            prefix.push_str("super::");
+        }
+    } else {
+        for _ in 0..(depth + 1) {
+            prefix.push_str("super::");
+        }
+        prefix.push_str(owner_mod);
+        prefix.push_str("::");
+    }
+    format!("{}{}", prefix, segs.join("::"))
+}
+
+fn scalar_fero_type(ctx: &EmitCtx, ft: &FieldType, depth: usize) -> String {
+    match ft {
+        FieldType::Double => "f64".to_string(),
+        FieldType::Float => "f32".to_string(),
+        FieldType::Int64 | FieldType::SFixed64 | FieldType::SInt64 => "i64".to_string(),
+        FieldType::UInt64 | FieldType::Fixed64 => "u64".to_string(),
+        FieldType::Int32 | FieldType::SFixed32 | FieldType::SInt32 => "i32".to_string(),
+        FieldType::UInt32 | FieldType::Fixed32 => "u32".to_string(),
+        FieldType::Bool => "bool".to_string(),
+        FieldType::String => "::std::string::String".to_string(),
+        FieldType::Bytes => "::std::vec::Vec<u8>".to_string(),
+        FieldType::Message(n) | FieldType::Enum(n) | FieldType::Unresolved(n) => {
+            if n.as_str() == ".google.protobuf.NullValue" {
+                "i32".to_string()
+            } else {
+                resolve_fero_type_path(ctx, n.as_str(), depth)
+            }
+        }
+    }
+}
+
+fn encoding_mod_for(ft: &FieldType) -> &'static str {
+    match ft {
+        FieldType::Double => "::protobuf::encoding::double",
+        FieldType::Float => "::protobuf::encoding::float",
+        FieldType::Int64 => "::protobuf::encoding::int64",
+        FieldType::UInt64 => "::protobuf::encoding::uint64",
+        FieldType::Int32 => "::protobuf::encoding::int32",
+        FieldType::Fixed64 => "::protobuf::encoding::fixed64",
+        FieldType::Fixed32 => "::protobuf::encoding::fixed32",
+        FieldType::Bool => "::protobuf::encoding::bool_field",
+        FieldType::String => "::protobuf::encoding::string",
+        FieldType::Bytes => "::protobuf::encoding::bytes",
+        FieldType::UInt32 => "::protobuf::encoding::uint32",
+        FieldType::SFixed32 => "::protobuf::encoding::sfixed32",
+        FieldType::SFixed64 => "::protobuf::encoding::sfixed64",
+        FieldType::SInt32 => "::protobuf::encoding::sint32",
+        FieldType::SInt64 => "::protobuf::encoding::sint64",
+        FieldType::Enum(n) if n.as_str() == ".google.protobuf.NullValue" => {
+            "::protobuf::encoding::int32"
+        }
+        FieldType::Enum(_) => "::protobuf::encoding::enum_field",
+        FieldType::Message(_) | FieldType::Unresolved(_) => "::protobuf::encoding::message",
+    }
+}
+
+fn map_entry_fields<'a>(
+    entry: &'a MessageDescriptor,
+) -> Result<(&'a FieldDescriptor, &'a FieldDescriptor)> {
+    let Some(kf) = entry.field_by_number(1) else {
+        return Err(Error::schema(
+            format!(
+            "map entry `{}` missing key field 1",
+            entry.full_name
+        ),
+        ));
+    };
+    let Some(vf) = entry.field_by_number(2) else {
+        return Err(Error::schema(
+            format!(
+            "map entry `{}` missing value field 2",
+            entry.full_name
+        ),
+        ));
+    };
+    Ok((kf, vf))
+}
+
+// Detects direct, mutual (A -> B -> A), and nested recursion cycles so
+// cycle-closing singular/oneof message fields are automatically boxed.
+fn needs_box(set: &FileDescriptorSet, parent_full_name: &str, ft: &FieldType) -> bool {
+    let FieldType::Message(target) = ft else {
+        return false;
+    };
+    if target.as_str() == parent_full_name {
+        return true;
+    }
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = vec![target.clone()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let Some(desc) = set.find_message(cur.as_str()) else {
+            continue;
+        };
+        for f in desc.fields.iter() {
+            if f.label == FieldLabel::Repeated {
+                // Vec and BTreeMap already heap-allocate, breaking size cycles.
+                continue;
+            }
+            if let FieldType::Message(next) = &f.field_type {
+                if next.as_str() == parent_full_name {
+                    return true;
+                }
+                stack.push(next.clone());
+            }
+        }
+    }
+    false
+}
+
+fn is_optional_field(syntax: Syntax, f: &FieldDescriptor) -> bool {
+    if f.label == FieldLabel::Repeated {
+        return false;
+    }
+    if let FieldType::Message(_) = &f.field_type {
+        return true;
+    }
+    f.proto3_optional || (syntax == Syntax::Proto2 && f.label == FieldLabel::Optional)
+}
+
+fn emit_message(
+    ctx: &mut EmitCtx,
+    m: &MessageDescriptor,
+    depth: usize,
+    out: &mut String,
+) -> Result<()> {
+    if m.is_map_entry {
+        return Ok(());
+    }
+    let mname = sanitize_ident(m.name.as_str());
+    let mod_name = sanitize_ident(pascal_to_snake(m.name.as_str()).as_str());
+
+    let has_nested = !m.oneofs.is_empty()
+        || !m.nested_enums.is_empty()
+        || m.nested_messages.iter().any(|nm| !nm.is_map_entry);
+
+    emit_doc(
+        out,
+        m.doc.as_str(),
+        format!("Generated Protobuf message `{}`.", m.full_name).as_str(),
+        depth,
+    );
+    indent(out, depth);
+    if ctx.derive_serde {
+        out.push_str("#[derive(Clone, Debug, Default, PartialEq, ::serde::Serialize, ::serde::Deserialize)]\n");
+    } else {
+        out.push_str("#[derive(Clone, Debug, Default, PartialEq)]\n");
+    }
+    indent(out, depth);
+    let _ = fmt::write(out, format_args!("pub struct {} {{\n", mname));
+
+    for f in m.fields.iter() {
+        if f.oneof_index.is_some() {
+            continue;
+        }
+        let fname = sanitize_ident(f.name.as_str());
+        emit_doc(
+            out,
+            f.doc.as_str(),
+            format!("Protobuf field `{}` (`tag = {}`).", f.name, f.number).as_str(),
+            depth + 1,
+        );
+        indent(out, depth + 1);
+        let ty = field_fero_type(ctx, m, f, depth)?;
+        let _ = fmt::write(out, format_args!("pub {}: {},\n", fname, ty));
+    }
+
+    for oneof in m.oneofs.iter() {
+        let oname = sanitize_ident(oneof.name.as_str());
+        let otype = sanitize_ident(snake_to_pascal(oneof.name.as_str()).as_str());
+        emit_doc(
+            out,
+            oneof.doc.as_str(),
+            format!("Protobuf oneof `{}`.", oneof.name).as_str(),
+            depth + 1,
+        );
+        indent(out, depth + 1);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "pub {}: ::std::option::Option<{}::{}>,\n",
+                oname, mod_name, otype
+            ),
+        );
+    }
+
+    indent(out, depth);
+    out.push_str("}\n\n");
+
+    emit_message_impl(ctx, m, mname.as_str(), depth, out)?;
+
+    if has_nested {
+        emit_doc(
+            out,
+            "",
+            format!("Nested types and `oneof` enums for [`{}`].", mname).as_str(),
+            depth,
+        );
+        indent(out, depth);
+        let _ = fmt::write(out, format_args!("pub mod {} {{\n", mod_name));
+        for (oi, oneof) in m.oneofs.iter().enumerate() {
+            emit_oneof(
+                ctx,
+                m,
+                oi,
+                oneof.name.as_str(),
+                oneof.doc.as_str(),
+                depth + 1,
+                out,
+            );
+        }
+        for ne in m.nested_enums.iter() {
+            emit_enum(ctx, ne, depth + 1, out);
+        }
+        for nm in m.nested_messages.iter() {
+            emit_message(ctx, nm, depth + 1, out)?;
+        }
+        indent(out, depth);
+        out.push_str("}\n\n");
+    }
+    Ok(())
+}
+
+fn field_fero_type(
+    ctx: &EmitCtx,
+    parent: &MessageDescriptor,
+    f: &FieldDescriptor,
+    depth: usize,
+) -> Result<String> {
+    if let Some(entry) = map_entry_descriptor(ctx.set, f) {
+        let (kf, vf) = map_entry_fields(entry)?;
+        let kt = scalar_fero_type(ctx, &kf.field_type, depth);
+        let vt = scalar_fero_type(ctx, &vf.field_type, depth);
+        return Ok(format!("::std::collections::BTreeMap<{}, {}>", kt, vt));
+    }
+    let base = scalar_fero_type(ctx, &f.field_type, depth);
+    if f.label == FieldLabel::Repeated {
+        return Ok(format!("::std::vec::Vec<{}>", base));
+    }
+    if is_optional_field(ctx.syntax, f) {
+        if needs_box(ctx.set, parent.full_name.as_str(), &f.field_type) {
+            return Ok(format!("::std::option::Option<::std::boxed::Box<{}>>", base));
+        }
+        return Ok(format!("::std::option::Option<{}>", base));
+    }
+    Ok(base)
+}
+
+fn emit_message_impl(
+    ctx: &EmitCtx,
+    m: &MessageDescriptor,
+    mname: &str,
+    depth: usize,
+    out: &mut String,
+) -> Result<()> {
+    indent(out, depth);
+    let _ = fmt::write(
+        out,
+        format_args!("impl ::protobuf::Message for {} {{\n", mname),
+    );
+
+    // encode_raw
+    indent(out, depth + 1);
+    out.push_str("fn encode_raw(&self, __buf: &mut ::std::vec::Vec<u8>) {\n");
+    indent(out, depth + 2);
+    out.push_str("let _ = __buf;\n");
+    for f in m.fields.iter() {
+        if f.oneof_index.is_some() {
+            continue;
+        }
+        let fname = sanitize_ident(f.name.as_str());
+        indent(out, depth + 2);
+        if let Some(entry) = map_entry_descriptor(ctx.set, f) {
+            let (kf, vf) = map_entry_fields(entry)?;
+            let km = encoding_mod_for(&kf.field_type);
+            let vm = encoding_mod_for(&vf.field_type);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "::protobuf::encoding::map::encode_btreemap({}u32, &self.{}, {}::encode, {}::encoded_len, {}::encode, {}::encoded_len, __buf);\n",
+                    f.number, fname, km, km, vm, vm
+                ),
+            );
+        } else if f.label == FieldLabel::Repeated {
+            let em = encoding_mod_for(&f.field_type);
+            let func = if f.is_packed(ctx.syntax) {
+                "encode_packed"
+            } else {
+                "encode_repeated"
+            };
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}({}u32, self.{}.as_slice(), __buf);\n",
+                    em, func, f.number, fname
+                ),
+            );
+        } else if is_optional_field(ctx.syntax, f) {
+            if needs_box(ctx.set, m.full_name.as_str(), &f.field_type) {
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "::protobuf::encoding::message::encode_boxed({}u32, &self.{}, __buf);\n",
+                        f.number, fname
+                    ),
+                );
+            } else {
+                let em = encoding_mod_for(&f.field_type);
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "{}::encode_optional({}u32, &self.{}, __buf);\n",
+                        em, f.number, fname
+                    ),
+                );
+            }
+        } else {
+            let em = encoding_mod_for(&f.field_type);
+            let enc_fn = if f.label == FieldLabel::Required {
+                "encode_always"
+            } else {
+                "encode"
+            };
+            let _ = fmt::write(
+                out,
+                format_args!("{}::{}({}u32, &self.{}, __buf);\n", em, enc_fn, f.number, fname),
+            );
+        }
+    }
+    for oneof in m.oneofs.iter() {
+        let oname = sanitize_ident(oneof.name.as_str());
+        indent(out, depth + 2);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "if let ::std::option::Option::Some(__v) = &self.{} {{ ::protobuf::Oneof::encode(__v, __buf); }}\n",
+                oname
+            ),
+        );
+    }
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    // encoded_len
+    indent(out, depth + 1);
+    out.push_str("fn encoded_len(&self) -> usize {\n");
+    indent(out, depth + 2);
+    out.push_str("let mut __len = 0usize;\n");
+    for f in m.fields.iter() {
+        if f.oneof_index.is_some() {
+            continue;
+        }
+        let fname = sanitize_ident(f.name.as_str());
+        indent(out, depth + 2);
+        if let Some(entry) = map_entry_descriptor(ctx.set, f) {
+            let (kf, vf) = map_entry_fields(entry)?;
+            let km = encoding_mod_for(&kf.field_type);
+            let vm = encoding_mod_for(&vf.field_type);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "__len += ::protobuf::encoding::map::encoded_len_btreemap({}u32, &self.{}, {}::encoded_len, {}::encoded_len);\n",
+                    f.number, fname, km, vm
+                ),
+            );
+        } else if f.label == FieldLabel::Repeated {
+            let em = encoding_mod_for(&f.field_type);
+            let func = if f.is_packed(ctx.syntax) {
+                "encoded_len_packed"
+            } else {
+                "encoded_len_repeated"
+            };
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "__len += {}::{}({}u32, self.{}.as_slice());\n",
+                    em, func, f.number, fname
+                ),
+            );
+        } else if is_optional_field(ctx.syntax, f) {
+            if needs_box(ctx.set, m.full_name.as_str(), &f.field_type) {
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "__len += ::protobuf::encoding::message::encoded_len_boxed({}u32, &self.{});\n",
+                        f.number, fname
+                    ),
+                );
+            } else {
+                let em = encoding_mod_for(&f.field_type);
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "__len += {}::encoded_len_optional({}u32, &self.{});\n",
+                        em, f.number, fname
+                    ),
+                );
+            }
+        } else {
+            let em = encoding_mod_for(&f.field_type);
+            let len_fn = if f.label == FieldLabel::Required {
+                "encoded_len_always"
+            } else {
+                "encoded_len"
+            };
+            let _ = fmt::write(
+                out,
+                format_args!("__len += {}::{}({}u32, &self.{});\n", em, len_fn, f.number, fname),
+            );
+        }
+    }
+    for oneof in m.oneofs.iter() {
+        let oname = sanitize_ident(oneof.name.as_str());
+        indent(out, depth + 2);
+        let _ = fmt::write(
+            out,
+            format_args!(
+                "if let ::std::option::Option::Some(__v) = &self.{} {{ __len += ::protobuf::Oneof::encoded_len(__v); }}\n",
+                oname
+            ),
+        );
+    }
+    indent(out, depth + 2);
+    out.push_str("__len\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    // merge_field
+    indent(out, depth + 1);
+    out.push_str("fn merge_field(&mut self, __tag: u32, __wt: ::protobuf::wire::WireType, __buf: &mut &[u8], __ctx: ::protobuf::wire::DecodeContext) -> ::protobuf::Result<()> {\n");
+    indent(out, depth + 2);
+    out.push_str("match __tag {\n");
+    for f in m.fields.iter() {
+        if f.oneof_index.is_some() {
+            continue;
+        }
+        let fname = sanitize_ident(f.name.as_str());
+        indent(out, depth + 3);
+        if let Some(entry) = map_entry_descriptor(ctx.set, f) {
+            let (kf, vf) = map_entry_fields(entry)?;
+            let km = encoding_mod_for(&kf.field_type);
+            let vm = encoding_mod_for(&vf.field_type);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => ::protobuf::encoding::map::merge_btreemap(__wt, &mut self.{}, {}::merge, {}::merge, __buf, __ctx),\n",
+                    f.number, fname, km, vm
+                ),
+            );
+        } else if f.label == FieldLabel::Repeated {
+            let em = encoding_mod_for(&f.field_type);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => {}::merge_repeated(__wt, &mut self.{}, __buf, __ctx),\n",
+                    f.number, em, fname
+                ),
+            );
+        } else if is_optional_field(ctx.syntax, f) {
+            if needs_box(ctx.set, m.full_name.as_str(), &f.field_type) {
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "{}u32 => ::protobuf::encoding::message::merge_boxed(__wt, &mut self.{}, __buf, __ctx),\n",
+                        f.number, fname
+                    ),
+                );
+            } else {
+                let em = encoding_mod_for(&f.field_type);
+                let _ = fmt::write(
+                    out,
+                    format_args!(
+                        "{}u32 => {}::merge_optional(__wt, &mut self.{}, __buf, __ctx),\n",
+                        f.number, em, fname
+                    ),
+                );
+            }
+        } else {
+            let em = encoding_mod_for(&f.field_type);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => {}::merge(__wt, &mut self.{}, __buf, __ctx),\n",
+                    f.number, em, fname
+                ),
+            );
+        }
+    }
+    for (oi, oneof) in m.oneofs.iter().enumerate() {
+        let oname = sanitize_ident(oneof.name.as_str());
+        let mut tags: Vec<String> = Vec::new();
+        for f in m.fields.iter() {
+            if f.oneof_index == Some(oi) {
+                tags.push(format!("{}u32", f.number));
+            }
+        }
+        if !tags.is_empty() {
+            indent(out, depth + 3);
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{} => ::protobuf::Oneof::merge(&mut self.{}, __tag, __wt, __buf, __ctx),\n",
+                    tags.join(" | "),
+                    oname
+                ),
+            );
+        }
+    }
+    indent(out, depth + 3);
+    out.push_str("_ => ::protobuf::wire::skip_field(__wt, __tag, __buf, __ctx),\n");
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    // clear
+    indent(out, depth + 1);
+    out.push_str("fn clear(&mut self) {\n");
+    for f in m.fields.iter() {
+        if f.oneof_index.is_some() {
+            continue;
+        }
+        let fname = sanitize_ident(f.name.as_str());
+        indent(out, depth + 2);
+        if f.label == FieldLabel::Repeated
+            || f.field_type == FieldType::String
+            || f.field_type == FieldType::Bytes
+        {
+            if is_optional_field(ctx.syntax, f) {
+                let _ = fmt::write(
+                    out,
+                    format_args!("self.{} = ::std::option::Option::None;\n", fname),
+                );
+            } else {
+                let _ = fmt::write(out, format_args!("self.{}.clear();\n", fname));
+            }
+        } else {
+            let _ = fmt::write(
+                out,
+                format_args!("self.{} = ::std::default::Default::default();\n", fname),
+            );
+        }
+    }
+    for oneof in m.oneofs.iter() {
+        let oname = sanitize_ident(oneof.name.as_str());
+        indent(out, depth + 2);
+        let _ = fmt::write(
+            out,
+            format_args!("self.{} = ::std::option::Option::None;\n", oname),
+        );
+    }
+    indent(out, depth + 1);
+    out.push_str("}\n");
+
+    indent(out, depth);
+    out.push_str("}\n\n");
+    Ok(())
+}
+
+fn emit_oneof(
+    ctx: &EmitCtx,
+    parent: &MessageDescriptor,
+    oneof_idx: usize,
+    oneof_name: &str,
+    doc: &str,
+    depth: usize,
+    out: &mut String,
+) {
+    let otype = sanitize_ident(snake_to_pascal(oneof_name).as_str());
+    emit_doc(
+        out,
+        doc,
+        format!("Generated Protobuf `oneof` enum `{}`.", oneof_name).as_str(),
+        depth,
+    );
+    indent(out, depth);
+    if ctx.derive_serde {
+        out.push_str(
+            "#[derive(Clone, Debug, PartialEq, ::serde::Serialize, ::serde::Deserialize)]\n",
+        );
+    } else {
+        out.push_str("#[derive(Clone, Debug, PartialEq)]\n");
+    }
+    indent(out, depth);
+    let _ = fmt::write(out, format_args!("pub enum {} {{\n", otype));
+
+    let mut variants: Vec<(&FieldDescriptor, String, String, bool)> = Vec::new();
+    for f in parent.fields.iter() {
+        if f.oneof_index != Some(oneof_idx) {
+            continue;
+        }
+        let vname = sanitize_ident(snake_to_pascal(f.name.as_str()).as_str());
+        let base_ty = scalar_fero_type(ctx, &f.field_type, depth);
+        let boxed = needs_box(ctx.set, parent.full_name.as_str(), &f.field_type);
+        let ty = if boxed {
+            format!("::std::boxed::Box<{}>", base_ty)
+        } else {
+            base_ty.clone()
+        };
+        emit_doc(
+            out,
+            f.doc.as_str(),
+            format!("Oneof variant `{}` (`tag = {}`).", f.name, f.number).as_str(),
+            depth + 1,
+        );
+        indent(out, depth + 1);
+        let _ = fmt::write(out, format_args!("{}({}),\n", vname, ty));
+        variants.push((f, vname, base_ty, boxed));
+    }
+    indent(out, depth);
+    out.push_str("}\n\n");
+
+    // impl ::protobuf::Oneof
+    indent(out, depth);
+    let _ = fmt::write(
+        out,
+        format_args!("impl ::protobuf::Oneof for {} {{\n", otype),
+    );
+
+    indent(out, depth + 1);
+    out.push_str("fn encode(&self, __buf: &mut ::std::vec::Vec<u8>) {\n");
+    indent(out, depth + 2);
+    out.push_str("match self {\n");
+    for (f, vname, _, boxed) in variants.iter() {
+        let em = encoding_mod_for(&f.field_type);
+        indent(out, depth + 3);
+        if *boxed {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => ::protobuf::encoding::message::encode({}u32, &**__v, __buf),\n",
+                    otype, vname, f.number
+                ),
+            );
+        } else if let FieldType::Message(_) = &f.field_type {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => {}::encode({}u32, __v, __buf),\n",
+                    otype, vname, em, f.number
+                ),
+            );
+        } else {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => {}::encode_always({}u32, __v, __buf),\n",
+                    otype, vname, em, f.number
+                ),
+            );
+        }
+    }
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    indent(out, depth + 1);
+    out.push_str("fn encoded_len(&self) -> usize {\n");
+    indent(out, depth + 2);
+    out.push_str("match self {\n");
+    for (f, vname, _, boxed) in variants.iter() {
+        let em = encoding_mod_for(&f.field_type);
+        indent(out, depth + 3);
+        if *boxed {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => ::protobuf::encoding::message::encoded_len({}u32, &**__v),\n",
+                    otype, vname, f.number
+                ),
+            );
+        } else if let FieldType::Message(_) = &f.field_type {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => {}::encoded_len({}u32, __v),\n",
+                    otype, vname, em, f.number
+                ),
+            );
+        } else {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}::{}(__v) => {}::encoded_len_always({}u32, __v),\n",
+                    otype, vname, em, f.number
+                ),
+            );
+        }
+    }
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n\n");
+
+    indent(out, depth + 1);
+    out.push_str("fn merge(__field: &mut ::std::option::Option<Self>, __tag: u32, __wt: ::protobuf::wire::WireType, __buf: &mut &[u8], __ctx: ::protobuf::wire::DecodeContext) -> ::protobuf::Result<()> {\n");
+    indent(out, depth + 2);
+    out.push_str("match __tag {\n");
+    for (f, vname, base_ty, boxed) in variants.iter() {
+        let em = encoding_mod_for(&f.field_type);
+        indent(out, depth + 3);
+        if *boxed {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => {{ let mut __m = match __field.take() {{ ::std::option::Option::Some({}::{}(__ex)) => __ex, _ => ::std::boxed::Box::new(<{} as ::std::default::Default>::default()) }}; ::protobuf::encoding::message::merge(__wt, &mut *__m, __buf, __ctx)?; *__field = ::std::option::Option::Some({}::{}(__m)); ::std::result::Result::Ok(()) }}\n",
+                    f.number, otype, vname, base_ty, otype, vname
+                ),
+            );
+        } else if let FieldType::Message(_) = &f.field_type {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => {{ let mut __m = match __field.take() {{ ::std::option::Option::Some({}::{}(__ex)) => __ex, _ => <{} as ::std::default::Default>::default() }}; {}::merge(__wt, &mut __m, __buf, __ctx)?; *__field = ::std::option::Option::Some({}::{}(__m)); ::std::result::Result::Ok(()) }}\n",
+                    f.number, otype, vname, base_ty, em, otype, vname
+                ),
+            );
+        } else {
+            let _ = fmt::write(
+                out,
+                format_args!(
+                    "{}u32 => {{ let mut __v = <{} as ::std::default::Default>::default(); {}::merge(__wt, &mut __v, __buf, __ctx)?; *__field = ::std::option::Option::Some({}::{}(__v)); ::std::result::Result::Ok(()) }}\n",
+                    f.number, base_ty, em, otype, vname
+                ),
+            );
+        }
+    }
+    indent(out, depth + 3);
+    out.push_str("_ => ::protobuf::wire::skip_field(__wt, __tag, __buf, __ctx),\n");
+    indent(out, depth + 2);
+    out.push_str("}\n");
+    indent(out, depth + 1);
+    out.push_str("}\n");
+
+    indent(out, depth);
+    out.push_str("}\n\n");
+}

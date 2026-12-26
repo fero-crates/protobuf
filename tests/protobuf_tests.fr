@@ -1,0 +1,1144 @@
+use std::collections::{BTreeMap, HashMap};
+
+use protobuf::{
+    Enumeration, ErrorKind, Message, Oneof, UnknownFields,
+    wire::{
+        self, WireType, decode_varint, encode_key, encode_varint, zigzag_decode_i32,
+        zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
+    },
+    wkt::{
+        Any, Duration, Empty, FieldMask, Int32Value, ListValue, Struct, Timestamp, Value, ValueKind,
+    },
+};
+
+#[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Status {
+    #[default]
+    #[proto(name = "STATUS_UNKNOWN")]
+    Unknown = 0,
+    #[proto(name = "STATUS_ACTIVE")]
+    Active = 1,
+    #[proto(name = "STATUS_DISABLED")]
+    Disabled = 2,
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct SubMsg {
+    #[proto(tag = 1)]
+    a: i32,
+    #[proto(tag = 2)]
+    b: String,
+}
+
+#[derive(Oneof, Clone, Debug, PartialEq)]
+enum Contact {
+    #[proto(tag = 10)]
+    Email(String),
+    #[proto(tag = 11, sint32)]
+    Extension(i32),
+    #[proto(tag = 12)]
+    Details(SubMsg),
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct FullRecord {
+    #[proto(tag = 1)]
+    i32_val: i32,
+    #[proto(tag = 2)]
+    i64_val: i64,
+    #[proto(tag = 3)]
+    u32_val: u32,
+    #[proto(tag = 4)]
+    u64_val: u64,
+    #[proto(tag = 5, sint32)]
+    s32_val: i32,
+    #[proto(tag = 6, sint64)]
+    s64_val: i64,
+    #[proto(tag = 7, fixed32)]
+    f32_int: u32,
+    #[proto(tag = 8, fixed64)]
+    f64_int: u64,
+    #[proto(tag = 9, sfixed32)]
+    sf32_int: i32,
+    #[proto(tag = 13, sfixed64)]
+    sf64_int: i64,
+    #[proto(tag = 14)]
+    fl: f32,
+    #[proto(tag = 15)]
+    db: f64,
+    #[proto(tag = 16)]
+    flag: bool,
+    #[proto(tag = 17)]
+    text: String,
+    #[proto(tag = 18, bytes)]
+    raw: Vec<u8>,
+    #[proto(tag = 19, enumeration)]
+    status: Status,
+    #[proto(tag = 20)]
+    opt_count: Option<i32>,
+    #[proto(tag = 21)]
+    packed_nums: Vec<i32>,
+    #[proto(tag = 22, unpacked)]
+    unpacked_nums: Vec<u32>,
+    #[proto(tag = 23)]
+    sub: Option<SubMsg>,
+    #[proto(tag = 24)]
+    attrs: BTreeMap<String, i32>,
+    #[proto(tag = 25)]
+    hmap: HashMap<i32, String>,
+    #[proto(oneof, tags = "10, 11, 12")]
+    contact: Option<Contact>,
+    #[proto(unknown_fields)]
+    unknown: UnknownFields,
+    #[proto(skip)]
+    local_only: usize,
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct TreeNode {
+    #[proto(tag = 1)]
+    value: i32,
+    #[proto(tag = 2)]
+    next: Option<Box<TreeNode>>,
+}
+
+#[test]
+fn wire_golden_vectors() {
+    // Official protobuf docs example: varint 150 -> [0x96, 0x01]
+    let mut buf = Vec::new();
+    encode_varint(150, &mut buf);
+    assert_eq!(buf, vec![0x96, 0x01]);
+    let mut slice = buf.as_slice();
+    assert_eq!(decode_varint(&mut slice).unwrap(), 150);
+    assert!(slice.is_empty());
+
+    // ZigZag official spec table
+    assert_eq!(zigzag_encode_i32(0), 0);
+    assert_eq!(zigzag_encode_i32(-1), 1);
+    assert_eq!(zigzag_encode_i32(1), 2);
+    assert_eq!(zigzag_encode_i32(-2), 3);
+    assert_eq!(zigzag_encode_i32(i32::MAX), 4_294_967_294);
+    assert_eq!(zigzag_encode_i32(i32::MIN), 4_294_967_295);
+    assert_eq!(zigzag_decode_i32(0), 0);
+    assert_eq!(zigzag_decode_i32(1), -1);
+    assert_eq!(zigzag_decode_i32(2), 1);
+    assert_eq!(zigzag_decode_i32(3), -2);
+    assert_eq!(zigzag_decode_i32(4_294_967_294), i32::MAX);
+    assert_eq!(zigzag_decode_i32(4_294_967_295), i32::MIN);
+    assert_eq!(zigzag_decode_i64(zigzag_encode_i64(i64::MIN)), i64::MIN);
+    assert_eq!(zigzag_decode_i64(zigzag_encode_i64(i64::MAX)), i64::MAX);
+
+    // Overflowing 11-byte varint rejected
+    let bad_varint = [0x80u8; 11];
+    let mut s = bad_varint.as_slice();
+    assert_eq!(decode_varint(&mut s).unwrap_err().kind(), ErrorKind::InvalidVarint);
+
+    // Invalid wire type 6 rejected
+    let bad_wt = [(1u8 << 3) | 6u8];
+    let mut s2 = bad_wt.as_slice();
+    assert_eq!(wire::decode_key(&mut s2).unwrap_err().kind(), ErrorKind::InvalidWireType);
+
+    // Tag 0 rejected
+    let bad_tag = [0x00u8];
+    let mut s3 = bad_tag.as_slice();
+    assert_eq!(wire::decode_key(&mut s3).unwrap_err().kind(), ErrorKind::InvalidTag);
+}
+
+#[test]
+fn derive_golden_wire_compatibility() {
+    // Official Protobuf docs Test1: { a: 150 } -> 08 96 01
+    let m1 = SubMsg {
+        a: 150,
+        b: String::new(),
+    };
+    assert_eq!(m1.encode_to_vec(), vec![0x08, 0x96, 0x01]);
+    assert_eq!(SubMsg::decode(&[0x08, 0x96, 0x01]).unwrap(), m1);
+
+    // Official Protobuf docs Test2: { b: "testing" } -> 12 07 74 65 73 74 69 6e 67
+    let m2 = SubMsg {
+        a: 0,
+        b: "testing".to_string(),
+    };
+    assert_eq!(
+        m2.encode_to_vec(),
+        vec![0x12, 0x07, b't', b'e', b's', b't', b'i', b'n', b'g']
+    );
+    assert_eq!(
+        SubMsg::decode(&[0x12, 0x07, b't', b'e', b's', b't', b'i', b'n', b'g']).unwrap(),
+        m2
+    );
+
+    // Negative int32 encodes as 10-byte two's-complement varint per spec
+    let neg = SubMsg {
+        a: -1,
+        b: String::new(),
+    };
+    assert_eq!(
+        neg.encode_to_vec(),
+        vec![0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    );
+    assert_eq!(SubMsg::decode(neg.encode_to_vec().as_slice()).unwrap(), neg);
+}
+
+#[test]
+fn derive_full_record_roundtrip_and_merge() {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("alpha".to_string(), 1);
+    attrs.insert("beta".to_string(), -2);
+    let mut hmap = HashMap::new();
+    hmap.insert(7, "seven".to_string());
+
+    let mut rec = FullRecord {
+        i32_val: -12345,
+        i64_val: i64::MIN / 2,
+        u32_val: 999_999,
+        u64_val: u64::MAX - 5,
+        s32_val: -42,
+        s64_val: -987_654_321_000,
+        f32_int: 0xdead_beef,
+        f64_int: 0x0123_4567_89ab_cdef,
+        sf32_int: -777,
+        sf64_int: -888_888_888_888,
+        fl: 3.25,
+        db: -123.456,
+        flag: true,
+        text: "hello fero".to_string(),
+        raw: vec![0, 1, 2, 255],
+        status: Status::Active,
+        opt_count: Some(0), // explicit presence: 0 must round-trip as Some(0)!
+        packed_nums: vec![3, 270, 86942, -5],
+        unpacked_nums: vec![10, 20, 30],
+        sub: Some(SubMsg {
+            a: 11,
+            b: "inner".to_string(),
+        }),
+        attrs,
+        hmap,
+        contact: Some(Contact::Details(SubMsg {
+            a: 99,
+            b: "oneof".to_string(),
+        })),
+        unknown: UnknownFields::new(),
+        local_only: 123,
+    };
+
+    let bytes = rec.encode_to_vec();
+    assert_eq!(bytes.len(), rec.encoded_len());
+
+    let decoded = FullRecord::decode(bytes.as_slice()).unwrap();
+    rec.local_only = 0; // skipped field defaults to 0
+    assert_eq!(decoded, rec);
+    assert_eq!(decoded.opt_count, Some(0));
+
+    // Message merge semantics: merging two encoded SubMsgs merges fields recursively.
+    let part1 = SubMsg {
+        a: 10,
+        b: String::new(),
+    };
+    let part2 = SubMsg {
+        a: 0,
+        b: "merged".to_string(),
+    };
+    let mut combined = part1.encode_to_vec();
+    combined.extend_from_slice(part2.encode_to_vec().as_slice());
+    let merged = SubMsg::decode(combined.as_slice()).unwrap();
+    assert_eq!(
+        merged,
+        SubMsg {
+            a: 10,
+            b: "merged".to_string(),
+        }
+    );
+
+    // Unknown fields preserved through decode -> re-encode
+    let mut with_unknown = bytes.clone();
+    encode_key(500, WireType::Varint, &mut with_unknown);
+    encode_varint(777, &mut with_unknown);
+    let dec_u = FullRecord::decode(with_unknown.as_slice()).unwrap();
+    assert_eq!(dec_u.unknown.len(), 1);
+    assert_eq!(dec_u.unknown.as_slice()[0].tag, 500);
+    let re_enc = dec_u.encode_to_vec();
+    let dec_u2 = FullRecord::decode(re_enc.as_slice()).unwrap();
+    assert_eq!(dec_u2.unknown, dec_u.unknown);
+
+    // Length-delimited framing
+    let mut stream = Vec::new();
+    part1.encode_length_delimited(&mut stream);
+    part2.encode_length_delimited(&mut stream);
+    let mut s = stream.as_slice();
+    assert_eq!(SubMsg::decode_length_delimited(&mut s).unwrap(), part1);
+    assert_eq!(SubMsg::decode_length_delimited(&mut s).unwrap(), part2);
+    assert!(s.is_empty());
+}
+
+#[test]
+fn recursive_boxed_message_and_recursion_limit() {
+    let tree = TreeNode {
+        value: 1,
+        next: Some(Box::new(TreeNode {
+            value: 2,
+            next: Some(Box::new(TreeNode {
+                value: 3,
+                next: None,
+            })),
+        })),
+    };
+    let bytes = tree.encode_to_vec();
+    assert_eq!(TreeNode::decode(bytes.as_slice()).unwrap(), tree);
+
+    // Enforce tight recursion limit
+    let err = TreeNode::decode_with_limit(bytes.as_slice(), 1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::RecursionLimitExceeded);
+}
+
+#[test]
+fn well_known_types_roundtrip() {
+    let ts = Timestamp::new(1_735_689_600, 123_000_000).unwrap();
+    assert_eq!(ts.to_rfc3339(), "2025-01-01T00:00:00.123Z");
+    assert_eq!(Timestamp::from_rfc3339("2025-01-01T00:00:00.123Z").unwrap(), ts);
+    assert_eq!(Timestamp::from_rfc3339("2025-01-01T08:00:00.123+08:00").unwrap(), ts);
+    assert_eq!(Timestamp::decode(ts.encode_to_vec().as_slice()).unwrap(), ts);
+
+    let dur = Duration::new(-5, -250_000_000).unwrap();
+    assert_eq!(dur.to_proto_json_string(), "-5.25s");
+    assert_eq!(Duration::from_proto_json_string("-5.25s").unwrap(), dur);
+    assert_eq!(Duration::decode(dur.encode_to_vec().as_slice()).unwrap(), dur);
+
+    let w = Int32Value { value: 42 };
+    let any = Any::pack("type.googleapis.com/google.protobuf.Int32Value", &w);
+    let any_dec = Any::decode(any.encode_to_vec().as_slice()).unwrap();
+    let unpacked: Int32Value = any_dec
+        .unpack("type.googleapis.com/google.protobuf.Int32Value")
+        .unwrap();
+    assert_eq!(unpacked, w);
+
+    let mask = FieldMask {
+        paths: vec!["user.name".to_string(), "user.email".to_string()],
+    };
+    assert_eq!(FieldMask::decode(mask.encode_to_vec().as_slice()).unwrap(), mask);
+    assert_eq!(Empty::decode(&[]).unwrap(), Empty {});
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "name".to_string(),
+        Value {
+            kind: Some(ValueKind::StringValue("fero".to_string())),
+        },
+    );
+    fields.insert(
+        "nums".to_string(),
+        Value {
+            kind: Some(ValueKind::ListValue(ListValue {
+                values: vec![
+                    Value {
+                        kind: Some(ValueKind::NumberValue(1.5)),
+                    },
+                    Value {
+                        kind: Some(ValueKind::BoolValue(true)),
+                    },
+                ],
+            })),
+        },
+    );
+    let st = Struct { fields };
+    assert_eq!(Struct::decode(st.encode_to_vec().as_slice()).unwrap(), st);
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn schema_parser_and_dynamic_message_interop() {
+    use protobuf::{
+        dynamic::{DynamicMessage, DynamicValue, MapKey},
+        schema::FileDescriptorSet,
+    };
+
+    let proto_src = r#"
+        syntax = "proto3";
+        package acme.v1;
+
+        // Status of a user account.
+        enum Status {
+            STATUS_UNKNOWN = 0;
+            STATUS_ACTIVE = 1;
+            STATUS_DISABLED = 2;
+        }
+
+        message SubMsg {
+            int32 a = 1;
+            string b = 2;
+        }
+
+        message Account {
+            uint64 id = 1;
+            string display_name = 2;
+            sint32 delta = 3;
+            Status status = 4;
+            repeated int32 scores = 5;
+            map<string, int32> labels = 6;
+            SubMsg meta = 7;
+            oneof contact {
+                string email = 10;
+                int32 ext = 11;
+            }
+        }
+
+        service AccountService {
+            rpc GetAccount(Account) returns (Account);
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_proto("account.proto", proto_src).unwrap();
+    let acc_desc = set.find_message(".acme.v1.Account").unwrap();
+    assert_eq!(acc_desc.fields.len(), 9);
+    assert_eq!(acc_desc.oneofs.len(), 1);
+    assert_eq!(acc_desc.field_by_name("display_name").unwrap().json_name, "displayName");
+
+    // Encode a SubMsg using compiled #[derive(Message)], decode via DynamicMessage!
+    let compiled = SubMsg {
+        a: 42,
+        b: "cross-check".to_string(),
+    };
+    let wire = compiled.encode_to_vec();
+    let dyn_sub = DynamicMessage::decode(&set, ".acme.v1.SubMsg", wire.as_slice()).unwrap();
+    let exp_a = DynamicValue::I32(42);
+    let exp_b = DynamicValue::String("cross-check".to_string());
+    assert_eq!(dyn_sub.get_by_tag(1), Some(&exp_a));
+    assert_eq!(dyn_sub.get_by_tag(2), Some(&exp_b));
+
+    // Re-encode via DynamicMessage and decode back into compiled struct!
+    let re_wire = dyn_sub.encode(&set, ".acme.v1.SubMsg").unwrap();
+    assert_eq!(SubMsg::decode(re_wire.as_slice()).unwrap(), compiled);
+
+    // Roundtrip a complex Account with map, packed repeated, enum, and oneof
+    let mut acc = DynamicMessage::new();
+    acc.set_field(acc_desc, "id", DynamicValue::U64(9_007_199_254_740_993))
+        .unwrap();
+    acc.set_field(
+        acc_desc,
+        "display_name",
+        DynamicValue::String("Lin".to_string()),
+    )
+    .unwrap();
+    acc.set_field(acc_desc, "delta", DynamicValue::I32(-17))
+        .unwrap();
+    acc.set_field(acc_desc, "status", DynamicValue::Enum(1))
+        .unwrap();
+    acc.set_field(
+        acc_desc,
+        "scores",
+        DynamicValue::List(vec![DynamicValue::I32(10), DynamicValue::I32(20)]),
+    )
+    .unwrap();
+    let mut labels = BTreeMap::new();
+    labels.insert(MapKey::String("env".to_string()), DynamicValue::I32(3));
+    acc.set_field(acc_desc, "labels", DynamicValue::Map(labels))
+        .unwrap();
+    acc.set_field(acc_desc, "meta", DynamicValue::Message(dyn_sub))
+        .unwrap();
+    acc.set_field(
+        acc_desc,
+        "email",
+        DynamicValue::String("lin@example.com".to_string()),
+    )
+    .unwrap();
+
+    let acc_bytes = acc.encode(&set, ".acme.v1.Account").unwrap();
+    let acc_dec = DynamicMessage::decode(&set, ".acme.v1.Account", acc_bytes.as_slice()).unwrap();
+    assert_eq!(acc_dec, acc);
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn codegen_generates_valid_fero_source() {
+    use protobuf::{codegen::Config, schema::FileDescriptorSet};
+
+    let proto_src = r#"
+        syntax = "proto3";
+        package demo.v1;
+        import "google/protobuf/timestamp.proto";
+
+        // User role.
+        enum Role {
+            ROLE_UNSPECIFIED = 0;
+            ROLE_ADMIN = 1;
+        }
+
+        // User record.
+        message User {
+            uint64 id = 1;
+            string name = 2;
+            Role role = 3;
+            optional string nickname = 4;
+            repeated sint32 scores = 5;
+            map<string, int32> counters = 6;
+            google.protobuf.Timestamp created_at = 7;
+            User manager = 8;
+
+            oneof auth {
+                string token = 10;
+                bytes cert = 11;
+            }
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_proto("user.proto", proto_src).unwrap();
+    let generated = Config::new().generate_to_string(&set).unwrap();
+    let code = generated.get("demo_v1.fr").unwrap();
+    assert!(code.contains("pub enum Role"));
+    assert!(code.contains("pub struct User"));
+    assert!(code.contains("impl ::protobuf::Message for User"));
+    assert!(code.contains("::protobuf::wkt::Timestamp"));
+    assert!(code.contains("::std::option::Option<::std::boxed::Box<User>>"));
+    assert!(code.contains("pub mod user"));
+    assert!(code.contains("pub enum Auth"));
+    assert!(code.contains("impl ::protobuf::Oneof for Auth"));
+}
+
+#[cfg(all(feature = "schema", feature = "json"))]
+#[test]
+fn proto_json_roundtrip() {
+    use protobuf::{
+        dynamic::{DynamicMessage, DynamicValue},
+        proto_json::{from_json_str, to_json_string},
+        schema::FileDescriptorSet,
+    };
+
+    let proto_src = r#"
+        syntax = "proto3";
+        package api;
+
+        enum Kind {
+            KIND_UNKNOWN = 0;
+            KIND_EVENT = 1;
+        }
+
+        message Event {
+            int64 event_id = 1;
+            string user_name = 2;
+            bytes payload = 3;
+            Kind kind = 4;
+            repeated uint32 tags = 5;
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_proto("event.proto", proto_src).unwrap();
+    let desc = set.find_message(".api.Event").unwrap();
+    let mut msg = DynamicMessage::new();
+    msg.set_field(desc, "event_id", DynamicValue::I64(9_007_199_254_740_995))
+        .unwrap();
+    msg.set_field(desc, "user_name", DynamicValue::String("Ada".to_string()))
+        .unwrap();
+    msg.set_field(desc, "payload", DynamicValue::Bytes(b"hi!".to_vec()))
+        .unwrap();
+    msg.set_field(desc, "kind", DynamicValue::Enum(1)).unwrap();
+    msg.set_field(
+        desc,
+        "tags",
+        DynamicValue::List(vec![DynamicValue::U32(1), DynamicValue::U32(2)]),
+    )
+    .unwrap();
+
+    let json_text = to_json_string(&set, ".api.Event", &msg).unwrap();
+    // Verify canonical Proto3 JSON conventions: camelCase, 64-bit string, base64 bytes, enum name
+    assert!(json_text.contains("\"eventId\":\"9007199254740995\""));
+    assert!(json_text.contains("\"userName\":\"Ada\""));
+    assert!(json_text.contains("\"payload\":\"aGkh\""));
+    assert!(json_text.contains("\"kind\":\"KIND_EVENT\""));
+
+    let decoded = from_json_str(&set, ".api.Event", json_text.as_str()).unwrap();
+    assert_eq!(decoded, msg);
+}
+
+#[cfg(feature = "chrono")]
+#[test]
+fn chrono_wkt_timestamp_conversion() {
+    use chrono::{TimeZone, Utc};
+
+    let dt = Utc.with_ymd_and_hms(2026, 12, 26, 9, 0, 0).unwrap();
+    let ts = Timestamp::from_datetime_utc(dt);
+    assert_eq!(ts.to_datetime_utc(), Some(dt));
+}
+
+#[cfg(all(feature = "serde", feature = "json"))]
+#[test]
+fn serde_wkt_roundtrip() {
+    use protobuf::wkt::{BoolValue, BytesValue, DoubleValue, Int64Value, StringValue, UInt32Value};
+
+    let ts = Timestamp::new(1_735_689_600, 500_000_000).unwrap();
+    let ts_json = json::to_string(&ts).unwrap();
+    assert_eq!(ts_json, "\"2025-01-01T00:00:00.5Z\"");
+    assert_eq!(json::from_str::<Timestamp>(ts_json.as_str()).unwrap(), ts);
+
+    let dur = Duration::new(12, 500_000_000).unwrap();
+    let dur_json = json::to_string(&dur).unwrap();
+    assert_eq!(dur_json, "\"12.5s\"");
+    assert_eq!(json::from_str::<Duration>(dur_json.as_str()).unwrap(), dur);
+
+    // Any roundtrip
+    let any = Any::pack(
+        "type.googleapis.com/demo.Sub",
+        &SubMsg {
+            a: 7,
+            b: "ok".to_string(),
+        },
+    );
+    let any_json = json::to_string(&any).unwrap();
+    assert_eq!(json::from_str::<Any>(any_json.as_str()).unwrap(), any);
+
+    // Struct / Value / ListValue roundtrip
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "null_v".to_string(),
+        Value {
+            kind: Some(ValueKind::NullValue(0)),
+        },
+    );
+    fields.insert(
+        "num_v".to_string(),
+        Value {
+            kind: Some(ValueKind::NumberValue(42.5)),
+        },
+    );
+    fields.insert(
+        "str_v".to_string(),
+        Value {
+            kind: Some(ValueKind::StringValue("hi".to_string())),
+        },
+    );
+    fields.insert(
+        "bool_v".to_string(),
+        Value {
+            kind: Some(ValueKind::BoolValue(true)),
+        },
+    );
+    fields.insert(
+        "list_v".to_string(),
+        Value {
+            kind: Some(ValueKind::ListValue(ListValue {
+                values: vec![Value {
+                    kind: Some(ValueKind::NumberValue(1.0)),
+                }],
+            })),
+        },
+    );
+    let st = Struct { fields };
+    let st_json = json::to_string(&st).unwrap();
+    assert_eq!(json::from_str::<Struct>(st_json.as_str()).unwrap(), st);
+
+    // Scalar wrapper roundtrips
+    let i32w = Int32Value { value: -9 };
+    assert_eq!(
+        json::from_str::<Int32Value>(json::to_string(&i32w).unwrap().as_str()).unwrap(),
+        i32w
+    );
+    let i64w = Int64Value {
+        value: 9_007_199_254_740_993,
+    };
+    assert_eq!(
+        json::from_str::<Int64Value>(json::to_string(&i64w).unwrap().as_str()).unwrap(),
+        i64w
+    );
+    let u32w = UInt32Value { value: 123 };
+    assert_eq!(
+        json::from_str::<UInt32Value>(json::to_string(&u32w).unwrap().as_str()).unwrap(),
+        u32w
+    );
+    let dw = DoubleValue { value: 2.5 };
+    assert_eq!(
+        json::from_str::<DoubleValue>(json::to_string(&dw).unwrap().as_str()).unwrap(),
+        dw
+    );
+    let bw = BoolValue { value: true };
+    assert_eq!(
+        json::from_str::<BoolValue>(json::to_string(&bw).unwrap().as_str()).unwrap(),
+        bw
+    );
+    let sw = StringValue {
+        value: "wrapped".to_string(),
+    };
+    assert_eq!(
+        json::from_str::<StringValue>(json::to_string(&sw).unwrap().as_str()).unwrap(),
+        sw
+    );
+    let raw_w = BytesValue {
+        value: vec![1, 2, 3, 255],
+    };
+    assert_eq!(
+        json::from_str::<BytesValue>(json::to_string(&raw_w).unwrap().as_str()).unwrap(),
+        raw_w
+    );
+    assert_eq!(json::from_str::<Empty>("{}").unwrap(), Empty {});
+    assert!(json::from_str::<Empty>("123").is_err());
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct RepeatedBytesMsg {
+    #[proto(tag = 1, bytes)]
+    chunks: Vec<Vec<u8>>,
+}
+
+#[derive(Message, Clone, Debug, Default, PartialEq)]
+struct GenericEnvelope<T> {
+    #[proto(tag = 1)]
+    id: u32,
+    #[proto(tag = 2)]
+    payload: Option<T>,
+}
+
+#[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FancyEnum {
+    #[default]
+    Zero = 0,
+    HexVal = 0x10,
+    BinVal = 0b101,
+    UnderscoreVal = 1_000,
+    NegativeVal = -5,
+}
+
+#[test]
+fn derive_repeated_bytes_generic_and_enum_discriminants() {
+    let rb = RepeatedBytesMsg {
+        chunks: vec![vec![1, 2], vec![], vec![0xff, 0x00, 0x42]],
+    };
+    let wire = rb.encode_to_vec();
+    assert_eq!(RepeatedBytesMsg::decode(wire.as_slice()).unwrap(), rb);
+
+    let env = GenericEnvelope {
+        id: 7,
+        payload: Some(SubMsg {
+            a: 99,
+            b: "generic".to_string(),
+        }),
+    };
+    let env_wire = env.encode_to_vec();
+    assert_eq!(
+        GenericEnvelope::<SubMsg>::decode(env_wire.as_slice()).unwrap(),
+        env
+    );
+
+    assert_eq!(FancyEnum::HexVal.to_i32(), 16);
+    assert_eq!(FancyEnum::BinVal.to_i32(), 5);
+    assert_eq!(FancyEnum::UnderscoreVal.to_i32(), 1000);
+    assert_eq!(FancyEnum::NegativeVal.to_i32(), -5);
+    assert_eq!(FancyEnum::from_i32(16), Some(FancyEnum::HexVal));
+    assert_eq!(FancyEnum::from_i32(-5), Some(FancyEnum::NegativeVal));
+    assert_eq!(FancyEnum::from_str_name("UnderscoreVal"), Some(FancyEnum::UnderscoreVal));
+}
+
+#[test]
+fn wkt_validation_and_value_merge_regressions() {
+    // Non-ASCII / multi-byte UTF-8 must return Err instead of panicking on slice boundary
+    assert!(Timestamp::from_rfc3339("你好世界-01-01T00:00:00Z").is_err());
+    assert!(Timestamp::from_rfc3339("2025-01-01T00:00:00€").is_err());
+    assert!(Timestamp::from_rfc3339("2025-02-29T00:00:00Z").is_err());
+    assert!(Timestamp::from_rfc3339("2025-02-31T00:00:00Z").is_err());
+    assert!(Timestamp::from_rfc3339("0000-01-01T00:00:00Z").is_err());
+    assert!(Timestamp::from_rfc3339("2025-01-01T00:00:00+99:99").is_err());
+    assert!(Timestamp::from_rfc3339("2025-01-01T00:00:00+24:00").is_err());
+    assert!(Timestamp::from_rfc3339("2025-01-01T00:00:00.1234567890Z").is_err());
+    assert!(Timestamp::from_rfc3339("2024-02-29T23:59:59Z").is_ok());
+
+    // Duration strict parsing & i64::MIN boundary
+    let min_dur = Duration::from_proto_json_string("-9223372036854775808s").unwrap();
+    assert_eq!(min_dur.seconds, i64::MIN);
+    assert_eq!(min_dur.nanos, 0);
+    assert!(Duration::from_proto_json_string("9223372036854775808s").is_err());
+    assert!(Duration::from_proto_json_string("-+5s").is_err());
+    assert!(Duration::from_proto_json_string("-5.-1s").is_err());
+    assert!(Duration::from_proto_json_string("1.1234567890s").is_err());
+
+    // Value::merge_field merges repeated StructValue / ListValue wire entries
+    let mut f1 = BTreeMap::new();
+    f1.insert(
+        "a".to_string(),
+        Value {
+            kind: Some(ValueKind::NumberValue(1.0)),
+        },
+    );
+    let mut f2 = BTreeMap::new();
+    f2.insert(
+        "b".to_string(),
+        Value {
+            kind: Some(ValueKind::NumberValue(2.0)),
+        },
+    );
+    let v1 = Value {
+        kind: Some(ValueKind::StructValue(Struct { fields: f1 })),
+    };
+    let v2 = Value {
+        kind: Some(ValueKind::StructValue(Struct { fields: f2 })),
+    };
+    let mut combined = v1.encode_to_vec();
+    combined.extend_from_slice(v2.encode_to_vec().as_slice());
+    let merged_v = Value::decode(combined.as_slice()).unwrap();
+    if let Some(ValueKind::StructValue(st)) = merged_v.kind {
+        assert_eq!(st.fields.len(), 2);
+        assert!(st.fields.contains_key("a"));
+        assert!(st.fields.contains_key("b"));
+    } else {
+        panic!("expected merged StructValue");
+    }
+
+    let lv1 = Value {
+        kind: Some(ValueKind::ListValue(ListValue {
+            values: vec![Value {
+                kind: Some(ValueKind::NumberValue(1.0)),
+            }],
+        })),
+    };
+    let lv2 = Value {
+        kind: Some(ValueKind::ListValue(ListValue {
+            values: vec![Value {
+                kind: Some(ValueKind::NumberValue(2.0)),
+            }],
+        })),
+    };
+    let mut lv_wire = lv1.encode_to_vec();
+    lv_wire.extend_from_slice(lv2.encode_to_vec().as_slice());
+    let merged_lv = Value::decode(lv_wire.as_slice()).unwrap();
+    if let Some(ValueKind::ListValue(list)) = merged_lv.kind {
+        assert_eq!(list.values.len(), 2);
+    } else {
+        panic!("expected merged ListValue");
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn schema_parser_and_dynamic_regressions() {
+    use protobuf::{
+        dynamic::{DynamicMessage, DynamicValue},
+        schema::{FileDescriptorSet, Syntax},
+        wire::{WireType, encode_key, encode_varint},
+    };
+
+    // UTF-8 BOM, octal literals, string escapes, and contextual keywords as field/enum names
+    let src = "\u{feff}syntax = \"proto3\";
+        package edge;
+        option go_package = \"\\x41\\0B\";
+        enum Mode {
+            MODE_ZERO = 0;
+            MODE_OCT = 010;
+        }
+        message Keywords {
+            string message = 1;
+            int32 enum = 2;
+            bool optional = 3;
+            string map = 4;
+            string oneof = 5;
+            string service = 6;
+            string syntax = 7;
+            string package = 8;
+        }
+    ";
+    let set = FileDescriptorSet::parse_proto("edge.proto", src).unwrap();
+    let mode = set.find_enum(".edge.Mode").unwrap();
+    assert_eq!(mode.values[1].number, 8);
+    let kw = set.find_message(".edge.Keywords").unwrap();
+    assert_eq!(kw.fields.len(), 8);
+
+    // Invalid/duplicate/reserved tags rejected
+    assert!(
+        FileDescriptorSet::parse_proto("bad1.proto", "syntax = \"proto3\"; message M { int32 a = 0; }")
+            .is_err()
+    );
+    assert!(
+        FileDescriptorSet::parse_proto(
+            "bad2.proto",
+            "syntax = \"proto3\"; message M { int32 a = 19000; }"
+        )
+        .is_err()
+    );
+    assert!(
+        FileDescriptorSet::parse_proto(
+            "bad3.proto",
+            "syntax = \"proto3\"; message M { int32 a = 1; int32 b = 1; }"
+        )
+        .is_err()
+    );
+    assert!(
+        FileDescriptorSet::parse_proto(
+            "bad4.proto",
+            "syntax = \"proto3\"; message M { reserved 2; int32 a = 2; }"
+        )
+        .is_err()
+    );
+
+    // DynamicMessage::set_field clears sibling oneof field
+    let oneof_src = r#"
+        syntax = "proto3";
+        package o;
+        message Choice {
+            oneof pick {
+                string a = 1;
+                int32 b = 2;
+            }
+        }
+    "#;
+    let oset = FileDescriptorSet::parse_proto("o.proto", oneof_src).unwrap();
+    let odesc = oset.find_message(".o.Choice").unwrap();
+    let mut msg = DynamicMessage::new();
+    msg.set_field(odesc, "a", DynamicValue::String("first".to_string()))
+        .unwrap();
+    assert!(msg.get_by_tag(1).is_some());
+    msg.set_field(odesc, "b", DynamicValue::I32(42)).unwrap();
+    assert!(msg.get_by_tag(1).is_none());
+    let exp_b = DynamicValue::I32(42);
+    assert_eq!(msg.get_by_tag(2), Some(&exp_b));
+
+    // Synthetic proto3_optional oneof in binary FileDescriptorSet is pruned and real oneof_index
+    // remapped
+    fn encode_ld(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_key(tag, WireType::LengthDelimited, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    fn encode_str_f(tag: u32, s: &str, out: &mut Vec<u8>) {
+        encode_ld(tag, s.as_bytes(), out);
+    }
+    fn encode_var_f(tag: u32, v: u64, out: &mut Vec<u8>) {
+        encode_key(tag, WireType::Varint, out);
+        encode_varint(v, out);
+    }
+    // Field 1: optional int32 opt_x = 1; -> proto3_optional=true, oneof_index=0
+    let mut f1_bytes = Vec::new();
+    encode_str_f(1, "opt_x", &mut f1_bytes);
+    encode_var_f(3, 1, &mut f1_bytes);
+    encode_var_f(4, 1, &mut f1_bytes); // LABEL_OPTIONAL
+    encode_var_f(5, 5, &mut f1_bytes); // TYPE_INT32
+    encode_var_f(9, 0, &mut f1_bytes); // oneof_index = 0 (synthetic)
+    encode_var_f(17, 1, &mut f1_bytes); // proto3_optional = true
+    // Field 2: string real_choice = 2; -> oneof_index=1 (real)
+    let mut f2_bytes = Vec::new();
+    encode_str_f(1, "real_choice", &mut f2_bytes);
+    encode_var_f(3, 2, &mut f2_bytes);
+    encode_var_f(4, 1, &mut f2_bytes);
+    encode_var_f(5, 9, &mut f2_bytes); // TYPE_STRING
+    encode_var_f(9, 1, &mut f2_bytes); // oneof_index = 1 (real -> should remap to 0!)
+    // Oneof decl 0: "_opt_x" (synthetic), Oneof decl 1: "real_oneof"
+    let mut oo0 = Vec::new();
+    encode_str_f(1, "_opt_x", &mut oo0);
+    let mut oo1 = Vec::new();
+    encode_str_f(1, "real_oneof", &mut oo1);
+    let mut msg_bytes = Vec::new();
+    encode_str_f(1, "SynTest", &mut msg_bytes);
+    encode_ld(2, f1_bytes.as_slice(), &mut msg_bytes);
+    encode_ld(2, f2_bytes.as_slice(), &mut msg_bytes);
+    encode_ld(8, oo0.as_slice(), &mut msg_bytes);
+    encode_ld(8, oo1.as_slice(), &mut msg_bytes);
+    let mut file_bytes = Vec::new();
+    encode_str_f(1, "syn.proto", &mut file_bytes);
+    encode_str_f(2, "syn", &mut file_bytes);
+    encode_ld(4, msg_bytes.as_slice(), &mut file_bytes);
+    encode_str_f(12, "proto3", &mut file_bytes);
+    let mut fds_bytes = Vec::new();
+    encode_ld(1, file_bytes.as_slice(), &mut fds_bytes);
+
+    let bin_set = FileDescriptorSet::from_descriptor_set_bytes(fds_bytes.as_slice()).unwrap();
+    let syn_msg = bin_set.find_message(".syn.SynTest").unwrap();
+    assert_eq!(syn_msg.oneofs.len(), 1);
+    assert_eq!(syn_msg.oneofs[0].name, "real_oneof");
+    let opt_f = syn_msg.field_by_name("opt_x").unwrap();
+    assert!(opt_f.proto3_optional);
+    assert_eq!(opt_f.oneof_index, None);
+    let real_f = syn_msg.field_by_name("real_choice").unwrap();
+    assert_eq!(real_f.oneof_index, Some(0));
+
+    // Mixed proto2/proto3 nested message encoding preserves proto2 explicit zeros
+    let p2 = r#"
+        syntax = "proto2";
+        package p2;
+        message Inner {
+            optional int32 count = 1;
+        }
+    "#;
+    let p3 = r#"
+        syntax = "proto3";
+        package p3;
+        import "p2.proto";
+        message Outer {
+            p2.Inner inner = 1;
+        }
+    "#;
+    let mixed = FileDescriptorSet::parse_protos(&[("p2.proto", p2), ("p3.proto", p3)]).unwrap();
+    assert_eq!(mixed.files[0].syntax, Syntax::Proto2);
+    let inner_desc = mixed.find_message(".p2.Inner").unwrap();
+    let outer_desc = mixed.find_message(".p3.Outer").unwrap();
+    let mut inner_msg = DynamicMessage::new();
+    inner_msg
+        .set_field(inner_desc, "count", DynamicValue::I32(0))
+        .unwrap();
+    let mut outer_msg = DynamicMessage::new();
+    outer_msg
+        .set_field(outer_desc, "inner", DynamicValue::Message(inner_msg))
+        .unwrap();
+    let wire = outer_msg.encode(&mixed, ".p3.Outer").unwrap();
+    let decoded = DynamicMessage::decode(&mixed, ".p3.Outer", wire.as_slice()).unwrap();
+    if let Some(DynamicValue::Message(dec_inner)) = decoded.get_by_tag(1) {
+        let exp_zero = DynamicValue::I32(0);
+        assert_eq!(dec_inner.get_by_tag(1), Some(&exp_zero));
+    } else {
+        panic!("expected nested proto2 message with explicit zero field");
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn codegen_cross_package_required_alias_and_mutual_recursion() {
+    use protobuf::{codegen::Config, schema::FileDescriptorSet};
+
+    let common_proto = r#"
+        syntax = "proto3";
+        package common;
+        message Money {
+            int64 units = 1;
+        }
+    "#;
+    let billing_proto = r#"
+        syntax = "proto2";
+        package billing;
+        import "common.proto";
+
+        // Doc with ```code fence``` should be sanitized.
+        enum Color {
+            option allow_alias = true;
+            COLOR_UNKNOWN = 0;
+            COLOR_RED = 1;
+            COLOR_CRIMSON = 1;
+        }
+
+        message NodeA {
+            required int32 id = 1;
+            optional NodeB next = 2;
+            optional common.Money total = 3;
+            optional Color color = 4;
+        }
+
+        message NodeB {
+            optional NodeA back = 1;
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_protos(&[
+        ("common.proto", common_proto),
+        ("billing.proto", billing_proto),
+    ])
+    .unwrap();
+
+    let generated = Config::new().generate_to_string(&set).unwrap();
+    let code = generated.get("billing.fr").unwrap();
+    // Cross-package type uses super::common::Money
+    assert!(code.contains("super::common::Money"));
+    // Proto2 required field always encodes
+    assert!(code.contains("encode_always"));
+    assert!(code.contains("encoded_len_always"));
+    // allow_alias emits associated const alias & from_str_name support
+    assert!(code.contains("pub const CRIMSON: Color = Color::Red;"));
+    assert!(code.contains("\"COLOR_CRIMSON\""));
+    // Mutual recursion boxes at least one side of the cycle
+    assert!(code.contains("::std::boxed::Box<NodeB>") || code.contains("::std::boxed::Box<NodeA>"));
+    // Triple backticks sanitized in doc comments
+    assert!(!code.contains("```"));
+    assert!(code.contains("~~~code fence~~~"));
+}
+
+#[cfg(all(feature = "schema", feature = "json"))]
+#[test]
+fn proto_json_wkt_and_strict_validation() {
+    use protobuf::{
+        dynamic::{DynamicMessage, DynamicValue},
+        proto_json::{from_json_str, to_json_string},
+        schema::FileDescriptorSet,
+    };
+
+    let proto_src = r#"
+        syntax = "proto3";
+        package japi;
+        import "google/protobuf/timestamp.proto";
+        import "google/protobuf/duration.proto";
+        import "google/protobuf/field_mask.proto";
+        import "google/protobuf/struct.proto";
+        import "google/protobuf/wrappers.proto";
+        import "google/protobuf/any.proto";
+
+        message Payload {
+            int32 num = 1;
+            uint32 unum = 2;
+            float f = 3;
+            double d = 4;
+            bytes raw = 5;
+            google.protobuf.Timestamp ts = 6;
+            google.protobuf.Duration dur = 7;
+            google.protobuf.FieldMask mask = 8;
+            google.protobuf.Struct extra = 9;
+            google.protobuf.Int32Value opt_i32 = 10;
+            google.protobuf.Int64Value opt_i64 = 11;
+            google.protobuf.Any any_val = 12;
+            oneof choice {
+                string s_choice = 20;
+                int32 i_choice = 21;
+            }
+        }
+    "#;
+
+    let set = FileDescriptorSet::parse_proto("payload.proto", proto_src).unwrap();
+
+    // Canonical Proto3 JSON decoding for WKTs, special floats, exponential int, URL-safe unpadded
+    // base64
+    let input = r#"{
+        "num": 1e2,
+        "unum": 42,
+        "f": "Infinity",
+        "d": "-Infinity",
+        "raw": "-_8",
+        "ts": "2025-01-01T00:00:00.5Z",
+        "dur": "-5.25s",
+        "mask": "userName,a.bC",
+        "extra": {"k": [1, true, null, "v"]},
+        "optI32": -7,
+        "optI64": "9007199254740993",
+        "anyVal": {"@type": "type.googleapis.com/japi.Payload", "num": 5},
+        "sChoice": "hello"
+    }"#;
+
+    let decoded = from_json_str(&set, ".japi.Payload", input).unwrap();
+    let exp_num = DynamicValue::I32(100);
+    let exp_raw = DynamicValue::Bytes(vec![0xfb, 0xff]);
+    assert_eq!(decoded.get_by_tag(1), Some(&exp_num));
+    assert_eq!(decoded.get_by_tag(5), Some(&exp_raw));
+
+    let re_json = to_json_string(&set, ".japi.Payload", &decoded).unwrap();
+    assert!(re_json.contains("\"f\":\"Infinity\""));
+    assert!(re_json.contains("\"d\":\"-Infinity\""));
+    assert!(re_json.contains("\"ts\":\"2025-01-01T00:00:00.5Z\""));
+    assert!(re_json.contains("\"dur\":\"-5.25s\""));
+    assert!(re_json.contains("\"mask\":\"userName,a.bC\""));
+    assert!(re_json.contains("\"optI32\":-7"));
+    assert!(re_json.contains("\"optI64\":\"9007199254740993\""));
+    assert!(re_json.contains("\"@type\":\"type.googleapis.com/japi.Payload\""));
+
+    // NaN roundtrip
+    let mut nan_msg = DynamicMessage::new();
+    nan_msg.set_by_tag(4, DynamicValue::F64(f64::NAN));
+    let nan_json = to_json_string(&set, ".japi.Payload", &nan_msg).unwrap();
+    assert!(nan_json.contains("\"d\":\"NaN\""));
+    let nan_dec = from_json_str(&set, ".japi.Payload", nan_json.as_str()).unwrap();
+    if let Some(DynamicValue::F64(v)) = nan_dec.get_by_tag(4) {
+        assert!(v.is_nan());
+    } else {
+        panic!("expected NaN f64");
+    }
+
+    // Strict validation rejections: i32 overflow, u32 negative, f32 overflow, multi-oneof
+    assert!(from_json_str(&set, ".japi.Payload", r#"{"num": 3000000000}"#).is_err());
+    assert!(from_json_str(&set, ".japi.Payload", r#"{"unum": -1}"#).is_err());
+    assert!(from_json_str(&set, ".japi.Payload", r#"{"f": 1e300}"#).is_err());
+    assert!(
+        from_json_str(
+            &set,
+            ".japi.Payload",
+            r#"{"sChoice": "a", "iChoice": 1}"#
+        )
+        .is_err()
+    );
+}

@@ -1,0 +1,1100 @@
+//! Proto3 Canonical JSON (ProtoJSON) serialization and deserialization for
+//! [`DynamicMessage`](crate::dynamic::DynamicMessage) and Well-Known Types.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    option::Option::{None, Some},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use base64::prelude::*;
+
+use crate::{
+    dynamic::{DynamicMessage, DynamicValue, MapKey, map_entry_descriptor},
+    error::{Error, Result},
+    schema::{
+        FieldLabel, FieldType, FileDescriptorSet, MessageDescriptor, Syntax, pascal_to_snake,
+        snake_to_camel,
+    },
+    wire::DEFAULT_RECURSION_LIMIT,
+    wkt::{Duration, Timestamp},
+};
+
+/// Encodes a [`DynamicMessage`] to a Proto3 canonical JSON string.
+///
+/// Follows the official Proto3 JSON mapping:
+/// - Field names are emitted in `camelCase` (`json_name`);
+/// - 64-bit integers (`int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`) are encoded as decimal
+///   strings to preserve full 64-bit precision in JavaScript;
+/// - Non-finite floats are encoded as `"NaN"`, `"Infinity"`, and `"-Infinity"`;
+/// - `bytes` fields are encoded as standard Base64 strings;
+/// - Enum values are emitted as their symbolic names when known;
+/// - Well-Known Types (`Timestamp`, `Duration`, `FieldMask`, `Struct`, `Value`, `ListValue`, `Any`,
+///   `NullValue`, and all scalar wrappers) use their canonical Proto3 JSON forms.
+///
+/// # Examples
+///
+/// ```
+/// use protobuf::{
+///     dynamic::{DynamicMessage, DynamicValue},
+///     proto_json::{from_json_str, to_json_string},
+///     schema::FileDescriptorSet,
+/// };
+///
+/// let set = FileDescriptorSet::parse_proto(
+///     "m.proto",
+///     r#"syntax = "proto3"; package p; message Item { int64 item_id = 1; }"#,
+/// )
+/// .unwrap();
+/// let mut msg = DynamicMessage::new();
+/// msg.set_by_tag(1, DynamicValue::I64(42));
+/// let text = to_json_string(&set, ".p.Item", &msg).unwrap();
+/// assert_eq!(text, "{\"itemId\":\"42\"}");
+/// assert_eq!(from_json_str(&set, ".p.Item", text.as_str()).unwrap(), msg);
+/// ```
+pub fn to_json_string(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    msg: &DynamicMessage,
+) -> Result<String> {
+    let val = to_json_value(set, message_name, msg)?;
+    json::to_string(&val).map_err(|e| Error::invalid_data(e.to_string()))
+}
+
+/// Decodes a Proto3 canonical JSON string into a [`DynamicMessage`].
+///
+/// Accepts both `camelCase` (`json_name`) and original `snake_case` field names,
+/// as well as either string or numeric representations for 64-bit integers and
+/// enums, and standard/URL-safe padded/unpadded Base64 for `bytes`.
+pub fn from_json_str(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    input: &str,
+) -> Result<DynamicMessage> {
+    let val: json::Value = json::from_str(input).map_err(|e| Error::invalid_data(e.to_string()))?;
+    from_json_value(set, message_name, &val)
+}
+
+/// Converts a [`DynamicMessage`] to a `json::Value` using Proto3 JSON rules.
+pub fn to_json_value(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    msg: &DynamicMessage,
+) -> Result<json::Value> {
+    let Some(desc) = set.find_message(message_name) else {
+        return Err(Error::schema(
+            format!(
+            "message `{}` not found in descriptor set",
+            message_name
+        ),
+        ));
+    };
+    msg_to_json(set, desc, msg, DEFAULT_RECURSION_LIMIT)
+}
+
+/// Converts a `json::Value` into a [`DynamicMessage`] using Proto3 JSON rules.
+pub fn from_json_value(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    val: &json::Value,
+) -> Result<DynamicMessage> {
+    let Some(desc) = set.find_message(message_name) else {
+        return Err(Error::schema(
+            format!(
+            "message `{}` not found in descriptor set",
+            message_name
+        ),
+        ));
+    };
+    json_to_msg(set, desc, val, DEFAULT_RECURSION_LIMIT)
+}
+
+fn is_default_dyn_for_json(val: &DynamicValue) -> bool {
+    match val {
+        DynamicValue::Bool(b) => !*b,
+        DynamicValue::I32(v) => *v == 0,
+        DynamicValue::I64(v) => *v == 0,
+        DynamicValue::U32(v) => *v == 0,
+        DynamicValue::U64(v) => *v == 0,
+        DynamicValue::F32(v) => v.to_bits() == 0,
+        DynamicValue::F64(v) => v.to_bits() == 0,
+        DynamicValue::String(s) => s.is_empty(),
+        DynamicValue::Bytes(b) => b.is_empty(),
+        DynamicValue::Enum(e) => *e == 0,
+        DynamicValue::List(l) => l.is_empty(),
+        DynamicValue::Map(m) => m.is_empty(),
+        DynamicValue::Message(_) => false,
+    }
+}
+
+fn float_to_json(v: f64) -> json::Value {
+    if v.is_nan() {
+        json::Value::String("NaN".to_string())
+    } else if v == f64::INFINITY {
+        json::Value::String("Infinity".to_string())
+    } else if v == f64::NEG_INFINITY {
+        json::Value::String("-Infinity".to_string())
+    } else {
+        json::Value::from(v)
+    }
+}
+
+fn msg_to_json(
+    set: &FileDescriptorSet,
+    desc: &MessageDescriptor,
+    msg: &DynamicMessage,
+    depth: u32,
+) -> Result<json::Value> {
+    if depth == 0 {
+        return Err(Error::recursion_limit());
+    }
+
+    // Special WKT canonical JSON representations
+    match desc.full_name.as_str() {
+        ".google.protobuf.Timestamp" => {
+            let secs = match msg.fields.get(&1) {
+                Some(DynamicValue::I64(v)) => *v,
+                _ => 0,
+            };
+            let nanos = match msg.fields.get(&2) {
+                Some(DynamicValue::I32(v)) => *v,
+                _ => 0,
+            };
+            let ts = Timestamp::new(secs, nanos)?;
+            return Ok(json::Value::String(ts.to_rfc3339()));
+        }
+        ".google.protobuf.Duration" => {
+            let secs = match msg.fields.get(&1) {
+                Some(DynamicValue::I64(v)) => *v,
+                _ => 0,
+            };
+            let nanos = match msg.fields.get(&2) {
+                Some(DynamicValue::I32(v)) => *v,
+                _ => 0,
+            };
+            let dur = Duration::new(secs, nanos)?;
+            return Ok(json::Value::String(dur.to_proto_json_string()));
+        }
+        ".google.protobuf.FieldMask" => {
+            let mut camel_paths = Vec::new();
+            if let Some(DynamicValue::List(items)) = msg.fields.get(&1) {
+                for item in items.iter() {
+                    if let DynamicValue::String(p) = item {
+                        let segs: Vec<String> = p.split('.').map(snake_to_camel).collect();
+                        camel_paths.push(segs.join("."));
+                    }
+                }
+            }
+            return Ok(json::Value::String(camel_paths.join(",")));
+        }
+        ".google.protobuf.Struct" => {
+            let mut obj = BTreeMap::new();
+            if let Some(DynamicValue::Map(entries)) = msg.fields.get(&1) {
+                let Some(val_desc) = set.find_message(".google.protobuf.Value") else {
+                    return Err(Error::schema(
+                        "missing descriptor for .google.protobuf.Value".to_string(),
+                    ));
+                };
+                for (mk, mv) in entries.iter() {
+                    if let (MapKey::String(k), DynamicValue::Message(vm)) = (mk, mv) {
+                        obj.insert(k.clone(), msg_to_json(set, val_desc, vm, depth - 1)?);
+                    }
+                }
+            }
+            return Ok(json::Value::Object(obj));
+        }
+        ".google.protobuf.ListValue" => {
+            let mut arr = Vec::new();
+            if let Some(DynamicValue::List(items)) = msg.fields.get(&1) {
+                let Some(val_desc) = set.find_message(".google.protobuf.Value") else {
+                    return Err(Error::schema(
+                        "missing descriptor for .google.protobuf.Value".to_string(),
+                    ));
+                };
+                for item in items.iter() {
+                    if let DynamicValue::Message(vm) = item {
+                        arr.push(msg_to_json(set, val_desc, vm, depth - 1)?);
+                    }
+                }
+            }
+            return Ok(json::Value::Array(arr));
+        }
+        ".google.protobuf.Value" => {
+            if msg.fields.contains_key(&1) {
+                return Ok(json::Value::Null);
+            }
+            if let Some(DynamicValue::F64(n)) = msg.fields.get(&2) {
+                return Ok(float_to_json(*n));
+            }
+            if let Some(DynamicValue::String(s)) = msg.fields.get(&3) {
+                return Ok(json::Value::String(s.clone()));
+            }
+            if let Some(DynamicValue::Bool(b)) = msg.fields.get(&4) {
+                return Ok(json::Value::Bool(*b));
+            }
+            if let Some(DynamicValue::Message(sm)) = msg.fields.get(&5) {
+                let Some(sd) = set.find_message(".google.protobuf.Struct") else {
+                    return Err(Error::schema(
+                        "missing descriptor for .google.protobuf.Struct".to_string(),
+                    ));
+                };
+                return msg_to_json(set, sd, sm, depth - 1);
+            }
+            if let Some(DynamicValue::Message(lm)) = msg.fields.get(&6) {
+                let Some(ld) = set.find_message(".google.protobuf.ListValue") else {
+                    return Err(Error::schema(
+                        "missing descriptor for .google.protobuf.ListValue".to_string(),
+                    ));
+                };
+                return msg_to_json(set, ld, lm, depth - 1);
+            }
+            return Ok(json::Value::Null);
+        }
+        ".google.protobuf.Any" => {
+            let type_url = match msg.fields.get(&1) {
+                Some(DynamicValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let raw_val = match msg.fields.get(&2) {
+                Some(DynamicValue::Bytes(b)) => b.as_slice(),
+                _ => &[],
+            };
+            let mut obj = BTreeMap::new();
+            if type_url.is_empty() && raw_val.is_empty() {
+                return Ok(json::Value::Object(obj));
+            }
+            obj.insert("@type".to_string(), json::Value::String(type_url.clone()));
+            let short_name = type_url
+                .rfind('/')
+                .map_or(type_url.as_str(), |i| &type_url[i + 1..]);
+            if let Some(inner_desc) = set.find_message(short_name) {
+                let inner_msg =
+                    DynamicMessage::decode(set, inner_desc.full_name.as_str(), raw_val)?;
+                let inner_json = msg_to_json(set, inner_desc, &inner_msg, depth - 1)?;
+                if is_special_wkt(inner_desc.full_name.as_str()) {
+                    obj.insert("value".to_string(), inner_json);
+                } else if let json::Value::Object(inner_obj) = inner_json {
+                    for (k, v) in inner_obj.into_iter() {
+                        obj.insert(k, v);
+                    }
+                }
+            } else {
+                obj.insert(
+                    "value".to_string(),
+                    json::Value::String(BASE64_STANDARD.encode(raw_val)),
+                );
+            }
+            return Ok(json::Value::Object(obj));
+        }
+        ".google.protobuf.DoubleValue" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::F64(x)) => *x,
+                _ => 0.0,
+            };
+            return Ok(float_to_json(v));
+        }
+        ".google.protobuf.FloatValue" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::F32(x)) => *x as f64,
+                _ => 0.0,
+            };
+            return Ok(float_to_json(v));
+        }
+        ".google.protobuf.Int64Value" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::I64(x)) => *x,
+                _ => 0,
+            };
+            return Ok(json::Value::String(v.to_string()));
+        }
+        ".google.protobuf.UInt64Value" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::U64(x)) => *x,
+                _ => 0,
+            };
+            return Ok(json::Value::String(v.to_string()));
+        }
+        ".google.protobuf.Int32Value" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::I32(x)) => *x,
+                _ => 0,
+            };
+            return Ok(json::Value::from(v));
+        }
+        ".google.protobuf.UInt32Value" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::U32(x)) => *x,
+                _ => 0,
+            };
+            return Ok(json::Value::from(v));
+        }
+        ".google.protobuf.BoolValue" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::Bool(x)) => *x,
+                _ => false,
+            };
+            return Ok(json::Value::Bool(v));
+        }
+        ".google.protobuf.StringValue" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            return Ok(json::Value::String(v));
+        }
+        ".google.protobuf.BytesValue" => {
+            let v = match msg.fields.get(&1) {
+                Some(DynamicValue::Bytes(b)) => BASE64_STANDARD.encode(b.as_slice()),
+                _ => String::new(),
+            };
+            return Ok(json::Value::String(v));
+        }
+        _ => {}
+    }
+
+    let syntax = set.syntax_for_message(desc.full_name.as_str());
+    let mut obj: BTreeMap<String, json::Value> = BTreeMap::new();
+    for field in desc.fields.iter() {
+        let Some(val) = msg.fields.get(&field.number) else {
+            continue;
+        };
+        let explicit =
+            syntax == Syntax::Proto2 || field.proto3_optional || field.oneof_index.is_some();
+        if !explicit && is_default_dyn_for_json(val) {
+            continue;
+        }
+        if let Some(entry_desc) = map_entry_descriptor(set, field) {
+            let DynamicValue::Map(entries) = val else {
+                return Err(Error::invalid_data(
+                    format!(
+                    "expected Map value for field `{}`",
+                    field.name
+                ),
+                ));
+            };
+            let Some(vf) = entry_desc.field_by_number(2) else {
+                return Err(Error::schema(
+                    format!(
+                    "map entry `{}` missing value field 2",
+                    entry_desc.full_name
+                ),
+                ));
+            };
+            let mut mobj: BTreeMap<String, json::Value> = BTreeMap::new();
+            for (mk, mv) in entries.iter() {
+                let kstr = map_key_to_string(mk);
+                mobj.insert(kstr, dyn_to_json(set, &vf.field_type, mv, depth - 1)?);
+            }
+            obj.insert(field.json_name.clone(), json::Value::Object(mobj));
+            continue;
+        }
+        if field.label == FieldLabel::Repeated {
+            let DynamicValue::List(items) = val else {
+                return Err(Error::invalid_data(
+                    format!(
+                    "expected List value for repeated field `{}`",
+                    field.name
+                ),
+                ));
+            };
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                arr.push(dyn_to_json(set, &field.field_type, item, depth - 1)?);
+            }
+            obj.insert(field.json_name.clone(), json::Value::Array(arr));
+            continue;
+        }
+        obj.insert(
+            field.json_name.clone(),
+            dyn_to_json(set, &field.field_type, val, depth - 1)?,
+        );
+    }
+    Ok(json::Value::Object(obj))
+}
+
+fn is_special_wkt(full_name: &str) -> bool {
+    match full_name {
+        ".google.protobuf.Timestamp"
+        | ".google.protobuf.Duration"
+        | ".google.protobuf.FieldMask"
+        | ".google.protobuf.Struct"
+        | ".google.protobuf.Value"
+        | ".google.protobuf.ListValue"
+        | ".google.protobuf.DoubleValue"
+        | ".google.protobuf.FloatValue"
+        | ".google.protobuf.Int64Value"
+        | ".google.protobuf.UInt64Value"
+        | ".google.protobuf.Int32Value"
+        | ".google.protobuf.UInt32Value"
+        | ".google.protobuf.BoolValue"
+        | ".google.protobuf.StringValue"
+        | ".google.protobuf.BytesValue" => true,
+        _ => false,
+    }
+}
+
+fn dyn_to_json(
+    set: &FileDescriptorSet,
+    ft: &FieldType,
+    val: &DynamicValue,
+    depth: u32,
+) -> Result<json::Value> {
+    match (ft, val) {
+        (_, DynamicValue::Bool(b)) => Ok(json::Value::Bool(*b)),
+        (_, DynamicValue::I32(n)) => {
+            if let FieldType::Enum(en) = ft {
+                if en.as_str() == ".google.protobuf.NullValue" {
+                    return Ok(json::Value::Null);
+                }
+                if let Some(ed) = set.find_enum(en.as_str()) {
+                    if let Some(name) = ed.name_of(*n) {
+                        return Ok(json::Value::String(name.to_string()));
+                    }
+                }
+            }
+            Ok(json::Value::from(*n))
+        }
+        (_, DynamicValue::U32(n)) => Ok(json::Value::from(*n)),
+        // 64-bit integers encoded as strings per Proto3 JSON spec
+        (_, DynamicValue::I64(n)) => Ok(json::Value::String(n.to_string())),
+        (_, DynamicValue::U64(n)) => Ok(json::Value::String(n.to_string())),
+        (_, DynamicValue::F32(x)) => Ok(float_to_json(*x as f64)),
+        (_, DynamicValue::F64(x)) => Ok(float_to_json(*x)),
+        (_, DynamicValue::String(s)) => Ok(json::Value::String(s.clone())),
+        (_, DynamicValue::Bytes(b)) => {
+            Ok(json::Value::String(BASE64_STANDARD.encode(b.as_slice())))
+        }
+        (FieldType::Enum(en), DynamicValue::Enum(n)) => {
+            if en.as_str() == ".google.protobuf.NullValue" {
+                return Ok(json::Value::Null);
+            }
+            if let Some(ed) = set.find_enum(en.as_str()) {
+                if let Some(name) = ed.name_of(*n) {
+                    return Ok(json::Value::String(name.to_string()));
+                }
+            }
+            Ok(json::Value::from(*n))
+        }
+        (FieldType::Message(mn), DynamicValue::Message(sub)) => {
+            let Some(sd) = set.find_message(mn.as_str()) else {
+                return Err(Error::schema(
+                    format!(
+                    "missing message descriptor `{}`",
+                    mn
+                ),
+                ));
+            };
+            msg_to_json(set, sd, sub, depth)
+        }
+        _ => Err(Error::invalid_data(
+            format!(
+            "cannot convert {:?} to ProtoJSON",
+            ft
+        ),
+        )),
+    }
+}
+
+fn json_to_msg(
+    set: &FileDescriptorSet,
+    desc: &MessageDescriptor,
+    val: &json::Value,
+    depth: u32,
+) -> Result<DynamicMessage> {
+    if depth == 0 {
+        return Err(Error::recursion_limit());
+    }
+
+    // Special WKT canonical JSON decoding
+    match desc.full_name.as_str() {
+        ".google.protobuf.Timestamp" => {
+            let Some(s) = val.as_str() else {
+                return Err(Error::invalid_data(
+                    "expected RFC 3339 string for google.protobuf.Timestamp".to_string(),
+                ));
+            };
+            let ts = Timestamp::from_rfc3339(s)?;
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::I64(ts.seconds));
+            msg.set_by_tag(2, DynamicValue::I32(ts.nanos));
+            return Ok(msg);
+        }
+        ".google.protobuf.Duration" => {
+            let Some(s) = val.as_str() else {
+                return Err(Error::invalid_data(
+                    "expected duration string for google.protobuf.Duration".to_string(),
+                ));
+            };
+            let dur = Duration::from_proto_json_string(s)?;
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::I64(dur.seconds));
+            msg.set_by_tag(2, DynamicValue::I32(dur.nanos));
+            return Ok(msg);
+        }
+        ".google.protobuf.FieldMask" => {
+            let Some(s) = val.as_str() else {
+                return Err(Error::invalid_data(
+                    "expected string for google.protobuf.FieldMask".to_string(),
+                ));
+            };
+            let mut msg = DynamicMessage::new();
+            if !s.is_empty() {
+                let mut paths = Vec::new();
+                for part in s.split(',') {
+                    let segs: Vec<String> = part.split('.').map(pascal_to_snake).collect();
+                    paths.push(DynamicValue::String(segs.join(".")));
+                }
+                msg.set_by_tag(1, DynamicValue::List(paths));
+            }
+            return Ok(msg);
+        }
+        ".google.protobuf.Struct" => {
+            let json::Value::Object(obj) = val else {
+                return Err(Error::invalid_data(
+                    "expected JSON object for google.protobuf.Struct".to_string(),
+                ));
+            };
+            let Some(val_desc) = set.find_message(".google.protobuf.Value") else {
+                return Err(Error::schema(
+                    "missing descriptor for .google.protobuf.Value".to_string(),
+                ));
+            };
+            let mut fields = BTreeMap::new();
+            for (k, v) in obj.iter() {
+                let vm = json_to_msg(set, val_desc, v, depth - 1)?;
+                fields.insert(MapKey::String(k.clone()), DynamicValue::Message(vm));
+            }
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::Map(fields));
+            return Ok(msg);
+        }
+        ".google.protobuf.ListValue" => {
+            let json::Value::Array(arr) = val else {
+                return Err(Error::invalid_data(
+                    "expected JSON array for google.protobuf.ListValue".to_string(),
+                ));
+            };
+            let Some(val_desc) = set.find_message(".google.protobuf.Value") else {
+                return Err(Error::schema(
+                    "missing descriptor for .google.protobuf.Value".to_string(),
+                ));
+            };
+            let mut values = Vec::with_capacity(arr.len());
+            for item in arr.iter() {
+                values.push(DynamicValue::Message(json_to_msg(
+                    set,
+                    val_desc,
+                    item,
+                    depth - 1,
+                )?));
+            }
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::List(values));
+            return Ok(msg);
+        }
+        ".google.protobuf.Value" => {
+            let mut msg = DynamicMessage::new();
+            match val {
+                json::Value::Null => msg.set_by_tag(1, DynamicValue::Enum(0)),
+                json::Value::Bool(b) => msg.set_by_tag(4, DynamicValue::Bool(*b)),
+                json::Value::String(s) => msg.set_by_tag(3, DynamicValue::String(s.clone())),
+                json::Value::Number(_) => {
+                    msg.set_by_tag(2, DynamicValue::F64(json_to_f64(val)?));
+                }
+                json::Value::Object(_) => {
+                    let Some(sd) = set.find_message(".google.protobuf.Struct") else {
+                        return Err(Error::schema(
+                            "missing descriptor for .google.protobuf.Struct".to_string(),
+                        ));
+                    };
+                    msg.set_by_tag(
+                        5,
+                        DynamicValue::Message(json_to_msg(set, sd, val, depth - 1)?),
+                    );
+                }
+                json::Value::Array(_) => {
+                    let Some(ld) = set.find_message(".google.protobuf.ListValue") else {
+                        return Err(Error::schema(
+                            "missing descriptor for .google.protobuf.ListValue".to_string(),
+                        ));
+                    };
+                    msg.set_by_tag(
+                        6,
+                        DynamicValue::Message(json_to_msg(set, ld, val, depth - 1)?),
+                    );
+                }
+            }
+            return Ok(msg);
+        }
+        ".google.protobuf.Any" => {
+            let json::Value::Object(obj) = val else {
+                return Err(Error::invalid_data(
+                    "expected JSON object for google.protobuf.Any".to_string(),
+                ));
+            };
+            let mut msg = DynamicMessage::new();
+            if obj.is_empty() {
+                return Ok(msg);
+            }
+            let Some(type_url) = obj.get("@type").and_then(|v| v.as_str()) else {
+                return Err(Error::invalid_data(
+                    "google.protobuf.Any JSON object missing `@type`".to_string(),
+                ));
+            };
+            msg.set_by_tag(1, DynamicValue::String(type_url.to_string()));
+            let short_name = type_url.rfind('/').map_or(type_url, |i| &type_url[i + 1..]);
+            if let Some(inner_desc) = set.find_message(short_name) {
+                let inner_msg = if is_special_wkt(inner_desc.full_name.as_str()) {
+                    let Some(inner_v) = obj.get("value") else {
+                        return Err(Error::invalid_data(
+                            "google.protobuf.Any WKT missing `value` field".to_string(),
+                        ));
+                    };
+                    json_to_msg(set, inner_desc, inner_v, depth - 1)?
+                } else {
+                    let mut stripped = obj.clone();
+                    stripped.remove("@type");
+                    json_to_msg(set, inner_desc, &json::Value::Object(stripped), depth - 1)?
+                };
+                let encoded = inner_msg.encode(set, inner_desc.full_name.as_str())?;
+                msg.set_by_tag(2, DynamicValue::Bytes(encoded));
+            } else if let Some(v_str) = obj.get("value").and_then(|v| v.as_str()) {
+                msg.set_by_tag(2, DynamicValue::Bytes(decode_proto_base64(v_str)?));
+            }
+            return Ok(msg);
+        }
+        ".google.protobuf.DoubleValue" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::F64(json_to_f64(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.FloatValue" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::F32(json_to_f32(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.Int64Value" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::I64(json_to_i64(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.UInt64Value" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::U64(json_to_u64(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.Int32Value" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::I32(json_to_i32(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.UInt32Value" => {
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::U32(json_to_u32(val)?));
+            return Ok(msg);
+        }
+        ".google.protobuf.BoolValue" => {
+            let Some(b) = val.as_bool() else {
+                return Err(Error::invalid_data(
+                    "expected JSON boolean for BoolValue".to_string(),
+                ));
+            };
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::Bool(b));
+            return Ok(msg);
+        }
+        ".google.protobuf.StringValue" => {
+            let Some(s) = val.as_str() else {
+                return Err(Error::invalid_data(
+                    "expected JSON string for StringValue".to_string(),
+                ));
+            };
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::String(s.to_string()));
+            return Ok(msg);
+        }
+        ".google.protobuf.BytesValue" => {
+            let Some(s) = val.as_str() else {
+                return Err(Error::invalid_data(
+                    "expected base64 string for BytesValue".to_string(),
+                ));
+            };
+            let mut msg = DynamicMessage::new();
+            msg.set_by_tag(1, DynamicValue::Bytes(decode_proto_base64(s)?));
+            return Ok(msg);
+        }
+        _ => {}
+    }
+
+    let json::Value::Object(obj) = val else {
+        return Err(Error::invalid_data(
+            format!(
+            "expected JSON object for message `{}`",
+            desc.full_name
+        ),
+        ));
+    };
+    let mut msg = DynamicMessage::new();
+    let mut seen_fields: HashSet<u32> = HashSet::new();
+    let mut seen_oneofs: HashSet<usize> = HashSet::new();
+
+    for (k, v) in obj.iter() {
+        let Some(field) = desc.field_by_name(k.as_str()) else {
+            continue;
+        };
+        if !seen_fields.insert(field.number) {
+            return Err(Error::invalid_data(
+                format!(
+                "duplicate JSON field for `{}` in message `{}`",
+                field.name, desc.full_name
+            ),
+            ));
+        }
+
+        // `null` is a real value for `google.protobuf.Value` and `NullValue`;
+        // for all other fields it denotes absence/default.
+        if v.is_null() {
+            match &field.field_type {
+                FieldType::Message(mn) if mn.as_str() == ".google.protobuf.Value" => {
+                    if let Some(oi) = field.oneof_index {
+                        if !seen_oneofs.insert(oi) {
+                            return Err(Error::invalid_data(
+                                format!(
+                                "multiple fields set for oneof in `{}`",
+                                desc.full_name
+                            ),
+                            ));
+                        }
+                    }
+                    let mut vm = DynamicMessage::new();
+                    vm.set_by_tag(1, DynamicValue::Enum(0));
+                    msg.set_by_tag(field.number, DynamicValue::Message(vm));
+                }
+                FieldType::Enum(en) if en.as_str() == ".google.protobuf.NullValue" => {
+                    if let Some(oi) = field.oneof_index {
+                        if !seen_oneofs.insert(oi) {
+                            return Err(Error::invalid_data(
+                                format!(
+                                "multiple fields set for oneof in `{}`",
+                                desc.full_name
+                            ),
+                            ));
+                        }
+                    }
+                    msg.set_by_tag(field.number, DynamicValue::Enum(0));
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if let Some(oi) = field.oneof_index {
+            if !seen_oneofs.insert(oi) {
+                return Err(Error::invalid_data(
+                    format!(
+                    "multiple fields set for oneof in `{}`",
+                    desc.full_name
+                ),
+                ));
+            }
+        }
+
+        if let Some(entry_desc) = map_entry_descriptor(set, field) {
+            let json::Value::Object(mobj) = v else {
+                return Err(Error::invalid_data(
+                    format!(
+                    "expected JSON object for map field `{}`",
+                    field.name
+                ),
+                ));
+            };
+            let Some(kf) = entry_desc.field_by_number(1) else {
+                return Err(Error::schema(
+                    format!(
+                    "map entry `{}` missing key field 1",
+                    entry_desc.full_name
+                ),
+                ));
+            };
+            let Some(vf) = entry_desc.field_by_number(2) else {
+                return Err(Error::schema(
+                    format!(
+                    "map entry `{}` missing value field 2",
+                    entry_desc.full_name
+                ),
+                ));
+            };
+            let mut out_map = BTreeMap::new();
+            for (mk_str, mv_json) in mobj.iter() {
+                let mk = parse_map_key(&kf.field_type, mk_str.as_str())?;
+                let mv = json_to_dyn(set, &vf.field_type, mv_json, depth - 1)?;
+                out_map.insert(mk, mv);
+            }
+            msg.set_by_tag(field.number, DynamicValue::Map(out_map));
+            continue;
+        }
+        if field.label == FieldLabel::Repeated {
+            let json::Value::Array(items) = v else {
+                return Err(Error::invalid_data(
+                    format!(
+                    "expected JSON array for repeated field `{}`",
+                    field.name
+                ),
+                ));
+            };
+            let mut list = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                list.push(json_to_dyn(set, &field.field_type, item, depth - 1)?);
+            }
+            msg.set_by_tag(field.number, DynamicValue::List(list));
+            continue;
+        }
+        msg.set_by_tag(
+            field.number,
+            json_to_dyn(set, &field.field_type, v, depth - 1)?,
+        );
+    }
+    Ok(msg)
+}
+
+fn json_to_dyn(
+    set: &FileDescriptorSet,
+    ft: &FieldType,
+    val: &json::Value,
+    depth: u32,
+) -> Result<DynamicValue> {
+    match ft {
+        FieldType::Bool => match val.as_bool() {
+            Some(b) => Ok(DynamicValue::Bool(b)),
+            None => Err(Error::invalid_data("expected JSON boolean".to_string())),
+        },
+        FieldType::Int32 | FieldType::SInt32 | FieldType::SFixed32 => {
+            Ok(DynamicValue::I32(json_to_i32(val)?))
+        }
+        FieldType::Int64 | FieldType::SInt64 | FieldType::SFixed64 => {
+            Ok(DynamicValue::I64(json_to_i64(val)?))
+        }
+        FieldType::UInt32 | FieldType::Fixed32 => Ok(DynamicValue::U32(json_to_u32(val)?)),
+        FieldType::UInt64 | FieldType::Fixed64 => Ok(DynamicValue::U64(json_to_u64(val)?)),
+        FieldType::Float => Ok(DynamicValue::F32(json_to_f32(val)?)),
+        FieldType::Double => Ok(DynamicValue::F64(json_to_f64(val)?)),
+        FieldType::String => match val.as_str() {
+            Some(s) => Ok(DynamicValue::String(s.to_string())),
+            None => Err(Error::invalid_data("expected JSON string".to_string())),
+        },
+        FieldType::Bytes => match val.as_str() {
+            Some(s) => Ok(DynamicValue::Bytes(decode_proto_base64(s)?)),
+            None => Err(Error::invalid_data(
+                "expected base64 JSON string for bytes".to_string(),
+            )),
+        },
+        FieldType::Enum(en) => {
+            if en.as_str() == ".google.protobuf.NullValue" && val.is_null() {
+                return Ok(DynamicValue::Enum(0));
+            }
+            if let Some(s) = val.as_str() {
+                if let Some(ed) = set.find_enum(en.as_str()) {
+                    if let Some(n) = ed.number_of(s) {
+                        return Ok(DynamicValue::Enum(n));
+                    }
+                }
+                return Err(Error::invalid_data(
+                    format!(
+                    "unknown enum value `{}` for `{}`",
+                    s, en
+                ),
+                ));
+            }
+            Ok(DynamicValue::Enum(json_to_i32(val)?))
+        }
+        FieldType::Message(mn) => {
+            let Some(sd) = set.find_message(mn.as_str()) else {
+                return Err(Error::schema(
+                    format!(
+                    "missing message descriptor `{}`",
+                    mn
+                ),
+                ));
+            };
+            Ok(DynamicValue::Message(json_to_msg(set, sd, val, depth)?))
+        }
+        FieldType::Unresolved(n) => Err(Error::schema(format!("unresolved type `{}`", n))),
+    }
+}
+
+// Proto3 JSON accepts standard and URL-safe Base64, with or without `=` padding.
+fn decode_proto_base64(s: &str) -> Result<Vec<u8>> {
+    let trimmed = s.trim_end_matches('=');
+    let has_url = trimmed.contains('-') || trimmed.contains('_');
+    if has_url {
+        BASE64_URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .map_err(|e| Error::invalid_data(format!("invalid base64 bytes: {}", e)))
+    } else {
+        BASE64_STANDARD_NO_PAD
+            .decode(trimmed)
+            .map_err(|e| Error::invalid_data(format!("invalid base64 bytes: {}", e)))
+    }
+}
+
+fn json_to_i32(val: &json::Value) -> Result<i32> {
+    let n = json_to_i64(val)?;
+    if n < i32::MIN as i64 || n > i32::MAX as i64 {
+        return Err(Error::invalid_data(
+            format!("integer {} out of i32 range", n),
+        ));
+    }
+    Ok(n as i32)
+}
+
+fn json_to_u32(val: &json::Value) -> Result<u32> {
+    let n = json_to_u64(val)?;
+    if n > u32::MAX as u64 {
+        return Err(Error::invalid_data(
+            format!(
+            "unsigned integer {} out of u32 range",
+            n
+        ),
+        ));
+    }
+    Ok(n as u32)
+}
+
+fn json_to_i64(val: &json::Value) -> Result<i64> {
+    if let Some(n) = val.as_i64() {
+        return Ok(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9223372036854775808.0
+        {
+            return Ok(f as i64);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.parse::<i64>() {
+            return Ok(n);
+        }
+        if let Ok(f) = s.parse::<f64>() {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= (i64::MIN as f64)
+                && f < 9223372036854775808.0
+            {
+                return Ok(f as i64);
+            }
+        }
+        return Err(Error::invalid_data(
+            format!("invalid integer string {:?}", s),
+        ));
+    }
+    Err(Error::invalid_data(
+        "expected integer or integer string".to_string(),
+    ))
+}
+
+fn json_to_u64(val: &json::Value) -> Result<u64> {
+    if let Some(n) = val.as_u64() {
+        return Ok(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 18446744073709551616.0 {
+            return Ok(f as u64);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.parse::<u64>() {
+            return Ok(n);
+        }
+        if let Ok(f) = s.parse::<f64>() {
+            if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 18446744073709551616.0 {
+                return Ok(f as u64);
+            }
+        }
+        return Err(Error::invalid_data(
+            format!(
+            "invalid unsigned integer string {:?}",
+            s
+        ),
+        ));
+    }
+    Err(Error::invalid_data(
+        "expected unsigned integer or string".to_string(),
+    ))
+}
+
+fn json_to_f32(val: &json::Value) -> Result<f32> {
+    let x = json_to_f64(val)?;
+    if x.is_finite() {
+        let f = x as f32;
+        if !f.is_finite() {
+            return Err(Error::invalid_data(
+                format!(
+                "floating point {} out of f32 range",
+                x
+            ),
+            ));
+        }
+        Ok(f)
+    } else {
+        Ok(x as f32)
+    }
+}
+
+fn json_to_f64(val: &json::Value) -> Result<f64> {
+    if let Some(x) = val.as_f64() {
+        return Ok(x);
+    }
+    if let Some(s) = val.as_str() {
+        return match s {
+            "NaN" => Ok(f64::NAN),
+            "Infinity" => Ok(f64::INFINITY),
+            "-Infinity" => Ok(f64::NEG_INFINITY),
+            _ => s
+                .parse::<f64>()
+                .map_err(|_| Error::invalid_data(format!("invalid float string {:?}", s))),
+        };
+    }
+    Err(Error::invalid_data("expected JSON number".to_string()))
+}
+
+fn map_key_to_string(k: &MapKey) -> String {
+    match k {
+        MapKey::Bool(b) => b.to_string(),
+        MapKey::I32(n) => n.to_string(),
+        MapKey::I64(n) => n.to_string(),
+        MapKey::U32(n) => n.to_string(),
+        MapKey::U64(n) => n.to_string(),
+        MapKey::String(s) => s.clone(),
+    }
+}
+
+fn parse_map_key(ft: &FieldType, s: &str) -> Result<MapKey> {
+    match ft {
+        FieldType::Bool => match s {
+            "true" => Ok(MapKey::Bool(true)),
+            "false" => Ok(MapKey::Bool(false)),
+            _ => Err(Error::invalid_data(format!("invalid bool map key {:?}", s))),
+        },
+        FieldType::Int32 | FieldType::SInt32 | FieldType::SFixed32 => s
+            .parse::<i32>()
+            .map(MapKey::I32)
+            .map_err(|_| Error::invalid_data(format!("invalid i32 map key {:?}", s))),
+        FieldType::Int64 | FieldType::SInt64 | FieldType::SFixed64 => s
+            .parse::<i64>()
+            .map(MapKey::I64)
+            .map_err(|_| Error::invalid_data(format!("invalid i64 map key {:?}", s))),
+        FieldType::UInt32 | FieldType::Fixed32 => s
+            .parse::<u32>()
+            .map(MapKey::U32)
+            .map_err(|_| Error::invalid_data(format!("invalid u32 map key {:?}", s))),
+        FieldType::UInt64 | FieldType::Fixed64 => s
+            .parse::<u64>()
+            .map(MapKey::U64)
+            .map_err(|_| Error::invalid_data(format!("invalid u64 map key {:?}", s))),
+        FieldType::String => Ok(MapKey::String(s.to_string())),
+        _ => Err(Error::invalid_data(
+            "unsupported protobuf map key type".to_string(),
+        )),
+    }
+}

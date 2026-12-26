@@ -2431,7 +2431,7 @@ fn decode_descriptor_proto(
 
     if name.is_empty() {
         return Err(Error::schema(
-            "ServiceDescriptorProto is missing required field `name`".to_string(),
+            "DescriptorProto is missing required field `name`".to_string(),
         ));
     }
     let full_name = if prefix.is_empty() {
@@ -2590,22 +2590,33 @@ fn decode_enum_descriptor_proto(
     prefix: &str,
     ctx: DecodeContext,
 ) -> Result<EnumDescriptor> {
+    let inner_ctx = ctx.enter()?;
     let mut name = String::new();
     let mut values = Vec::new();
     while !buf.is_empty() {
         let (tag, wt) = decode_key(&mut buf)?;
         match tag {
-            1 => name = decode_str(&mut buf)?,
+            1 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
+                name = decode_str(&mut buf)?;
+            }
             2 => {
+                expect_wt(WireType::LengthDelimited, wt)?;
                 let mut vb = decode_len_delimited(&mut buf)?;
                 let mut vname = String::new();
                 let mut vnum = 0i32;
                 while !vb.is_empty() {
                     let (vtag, vwt) = decode_key(&mut vb)?;
                     match vtag {
-                        1 => vname = decode_str(&mut vb)?,
-                        2 => vnum = decode_varint(&mut vb)? as i32,
-                        _ => skip_field(vwt, vtag, &mut vb, ctx)?,
+                        1 => {
+                            expect_wt(WireType::LengthDelimited, vwt)?;
+                            vname = decode_str(&mut vb)?;
+                        }
+                        2 => {
+                            expect_wt(WireType::Varint, vwt)?;
+                            vnum = decode_varint(&mut vb)? as i32;
+                        }
+                        _ => skip_field(vwt, vtag, &mut vb, inner_ctx)?,
                     }
                 }
                 values.push(EnumValueDescriptor {
@@ -2614,12 +2625,12 @@ fn decode_enum_descriptor_proto(
                     doc: String::new(),
                 });
             }
-            _ => skip_field(wt, tag, &mut buf, ctx)?,
+            _ => skip_field(wt, tag, &mut buf, inner_ctx)?,
         }
     }
     if name.is_empty() {
         return Err(Error::schema(
-            "ServiceDescriptorProto is missing required field `name`".to_string(),
+            "EnumDescriptorProto is missing required field `name`".to_string(),
         ));
     }
     let full_name = if prefix.is_empty() {

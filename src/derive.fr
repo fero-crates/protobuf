@@ -560,6 +560,12 @@ pub fn derive_message(t: &TypeInfo) -> Result<Code, Error> {
             ));
         }
         if fa.repeated {
+            if is_vec_u8(fty) {
+                return Err(Error::at(
+                    f,
+                    "`Vec<u8>` represents a singular protobuf `bytes` field; use `Vec<Vec<u8>>` for repeated `bytes` or `Vec<u32>` for repeated integers",
+                ));
+            }
             return Err(Error::at(
                 f,
                 "`#[proto(repeated)]` requires a field of type `Vec<T>`",

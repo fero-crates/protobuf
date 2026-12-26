@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    default::Default,
     option::Option::{None, Some},
     string::{String, ToString},
     vec::Vec,
@@ -62,18 +63,106 @@ pub fn to_json_string(
     json::to_string(&val).map_err(|e| Error::invalid_data(e.to_string()))
 }
 
+/// Options controlling Proto3 JSON deserialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Whether unrecognized JSON object fields are silently ignored (`true` by
+    /// default) or rejected with
+    /// [`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData) (`false`,
+    /// strict Proto3 JSON mode).
+    pub ignore_unknown_fields: bool,
+    /// Maximum nesting depth allowed while decoding messages (defaults to
+    /// [`DEFAULT_RECURSION_LIMIT`]).
+    pub recursion_limit: u32,
+}
+
+impl Default for ParseOptions {
+    fn default() -> ParseOptions {
+        ParseOptions {
+            ignore_unknown_fields: true,
+            recursion_limit: DEFAULT_RECURSION_LIMIT,
+        }
+    }
+}
+
+impl ParseOptions {
+    /// Creates default parse options (`ignore_unknown_fields = true`,
+    /// `recursion_limit = DEFAULT_RECURSION_LIMIT`).
+    pub fn new() -> ParseOptions {
+        ParseOptions::default()
+    }
+
+    /// Creates strict Proto3 JSON parse options that reject unknown fields
+    /// (`ignore_unknown_fields = false`).
+    pub fn strict() -> ParseOptions {
+        ParseOptions {
+            ignore_unknown_fields: false,
+            recursion_limit: DEFAULT_RECURSION_LIMIT,
+        }
+    }
+
+    /// Sets whether unknown JSON object fields should be ignored.
+    pub fn ignore_unknown_fields(mut self, ignore: bool) -> ParseOptions {
+        self.ignore_unknown_fields = ignore;
+        self
+    }
+
+    /// Sets the maximum message nesting depth.
+    pub fn recursion_limit(mut self, limit: u32) -> ParseOptions {
+        self.recursion_limit = limit;
+        self
+    }
+}
+
 /// Decodes a Proto3 canonical JSON string into a [`DynamicMessage`].
 ///
 /// Accepts both `camelCase` (`json_name`) and original `snake_case` field names,
 /// as well as either string or numeric representations for 64-bit integers and
 /// enums, and standard/URL-safe padded/unpadded Base64 for `bytes`.
+///
+/// Unknown JSON fields are ignored by default. Use
+/// [`from_json_str_with_options`] with [`ParseOptions::strict`] to reject
+/// unknown fields.
 pub fn from_json_str(
     set: &FileDescriptorSet,
     message_name: &str,
     input: &str,
 ) -> Result<DynamicMessage> {
+    from_json_str_with_options(set, message_name, input, ParseOptions::default())
+}
+
+/// Decodes a Proto3 canonical JSON string into a [`DynamicMessage`] using
+/// custom [`ParseOptions`].
+///
+/// # Examples
+///
+/// ```
+/// use protobuf::{
+///     proto_json::{ParseOptions, from_json_str_with_options},
+///     schema::FileDescriptorSet,
+/// };
+///
+/// let set = FileDescriptorSet::parse_proto(
+///     "m.proto",
+///     r#"syntax = "proto3"; package p; message Item { string name = 1; }"#,
+/// )
+/// .unwrap();
+/// let res = from_json_str_with_options(
+///     &set,
+///     ".p.Item",
+///     r#"{"name":"ok","unknownField":1}"#,
+///     ParseOptions::strict(),
+/// );
+/// assert!(res.is_err());
+/// ```
+pub fn from_json_str_with_options(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    input: &str,
+    options: ParseOptions,
+) -> Result<DynamicMessage> {
     let val: json::Value = json::from_str(input).map_err(|e| Error::invalid_data(e.to_string()))?;
-    from_json_value(set, message_name, &val)
+    from_json_value_with_options(set, message_name, &val, options)
 }
 
 /// Converts a [`DynamicMessage`] to a `json::Value` using Proto3 JSON rules.
@@ -94,10 +183,25 @@ pub fn to_json_value(
 }
 
 /// Converts a `json::Value` into a [`DynamicMessage`] using Proto3 JSON rules.
+///
+/// Unknown JSON fields are ignored by default. Use
+/// [`from_json_value_with_options`] with [`ParseOptions::strict`] to reject
+/// unknown fields.
 pub fn from_json_value(
     set: &FileDescriptorSet,
     message_name: &str,
     val: &json::Value,
+) -> Result<DynamicMessage> {
+    from_json_value_with_options(set, message_name, val, ParseOptions::default())
+}
+
+/// Converts a `json::Value` into a [`DynamicMessage`] using Proto3 JSON rules
+/// and custom [`ParseOptions`].
+pub fn from_json_value_with_options(
+    set: &FileDescriptorSet,
+    message_name: &str,
+    val: &json::Value,
+    options: ParseOptions,
 ) -> Result<DynamicMessage> {
     let Some(desc) = set.find_message(message_name) else {
         return Err(Error::schema(
@@ -107,7 +211,7 @@ pub fn from_json_value(
         ),
         ));
     };
-    json_to_msg(set, desc, val, DEFAULT_RECURSION_LIMIT)
+    json_to_msg(set, desc, val, options.recursion_limit, options)
 }
 
 fn is_default_dyn_for_json(val: &DynamicValue) -> bool {
@@ -415,7 +519,8 @@ fn msg_to_json(
 
 fn is_special_wkt(full_name: &str) -> bool {
     match full_name {
-        ".google.protobuf.Timestamp"
+        ".google.protobuf.Any"
+        | ".google.protobuf.Timestamp"
         | ".google.protobuf.Duration"
         | ".google.protobuf.FieldMask"
         | ".google.protobuf.Struct"
@@ -501,6 +606,7 @@ fn json_to_msg(
     desc: &MessageDescriptor,
     val: &json::Value,
     depth: u32,
+    options: ParseOptions,
 ) -> Result<DynamicMessage> {
     if depth == 0 {
         return Err(Error::recursion_limit());
@@ -562,7 +668,7 @@ fn json_to_msg(
             };
             let mut fields = BTreeMap::new();
             for (k, v) in obj.iter() {
-                let vm = json_to_msg(set, val_desc, v, depth - 1)?;
+                let vm = json_to_msg(set, val_desc, v, depth - 1, options)?;
                 fields.insert(MapKey::String(k.clone()), DynamicValue::Message(vm));
             }
             let mut msg = DynamicMessage::new();
@@ -587,6 +693,7 @@ fn json_to_msg(
                     val_desc,
                     item,
                     depth - 1,
+                    options,
                 )?));
             }
             let mut msg = DynamicMessage::new();
@@ -610,7 +717,7 @@ fn json_to_msg(
                     };
                     msg.set_by_tag(
                         5,
-                        DynamicValue::Message(json_to_msg(set, sd, val, depth - 1)?),
+                        DynamicValue::Message(json_to_msg(set, sd, val, depth - 1, options)?),
                     );
                 }
                 json::Value::Array(_) => {
@@ -621,7 +728,7 @@ fn json_to_msg(
                     };
                     msg.set_by_tag(
                         6,
-                        DynamicValue::Message(json_to_msg(set, ld, val, depth - 1)?),
+                        DynamicValue::Message(json_to_msg(set, ld, val, depth - 1, options)?),
                     );
                 }
             }
@@ -646,21 +753,53 @@ fn json_to_msg(
             let short_name = type_url.rfind('/').map_or(type_url, |i| &type_url[i + 1..]);
             if let Some(inner_desc) = set.find_message(short_name) {
                 let inner_msg = if is_special_wkt(inner_desc.full_name.as_str()) {
+                    if !options.ignore_unknown_fields {
+                        for k in obj.keys() {
+                            if k.as_str() != "@type" && k.as_str() != "value" {
+                                return Err(Error::invalid_data(
+                                    format!(
+                                        "unknown JSON field `{}` in google.protobuf.Any",
+                                        k
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let Some(inner_v) = obj.get("value") else {
                         return Err(Error::invalid_data(
                             "google.protobuf.Any WKT missing `value` field".to_string(),
                         ));
                     };
-                    json_to_msg(set, inner_desc, inner_v, depth - 1)?
+                    json_to_msg(set, inner_desc, inner_v, depth - 1, options)?
                 } else {
                     let mut stripped = obj.clone();
                     stripped.remove("@type");
-                    json_to_msg(set, inner_desc, &json::Value::Object(stripped), depth - 1)?
+                    json_to_msg(
+                        set,
+                        inner_desc,
+                        &json::Value::Object(stripped),
+                        depth - 1,
+                        options,
+                    )?
                 };
                 let encoded = inner_msg.encode(set, inner_desc.full_name.as_str())?;
                 msg.set_by_tag(2, DynamicValue::Bytes(encoded));
-            } else if let Some(v_str) = obj.get("value").and_then(|v| v.as_str()) {
-                msg.set_by_tag(2, DynamicValue::Bytes(decode_proto_base64(v_str)?));
+            } else {
+                if !options.ignore_unknown_fields {
+                    for k in obj.keys() {
+                        if k.as_str() != "@type" && k.as_str() != "value" {
+                            return Err(Error::invalid_data(
+                                format!(
+                                    "unknown JSON field `{}` in google.protobuf.Any",
+                                    k
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(v_str) = obj.get("value").and_then(|v| v.as_str()) {
+                    msg.set_by_tag(2, DynamicValue::Bytes(decode_proto_base64(v_str)?));
+                }
             }
             return Ok(msg);
         }
@@ -741,6 +880,14 @@ fn json_to_msg(
 
     for (k, v) in obj.iter() {
         let Some(field) = desc.field_by_name(k.as_str()) else {
+            if !options.ignore_unknown_fields {
+                return Err(Error::invalid_data(
+                    format!(
+                        "unknown JSON field `{}` in message `{}`",
+                        k, desc.full_name
+                    ),
+                ));
+            }
             continue;
         };
         if !seen_fields.insert(field.number) {
@@ -828,7 +975,7 @@ fn json_to_msg(
             let mut out_map = BTreeMap::new();
             for (mk_str, mv_json) in mobj.iter() {
                 let mk = parse_map_key(&kf.field_type, mk_str.as_str())?;
-                let mv = json_to_dyn(set, &vf.field_type, mv_json, depth - 1)?;
+                let mv = json_to_dyn(set, &vf.field_type, mv_json, depth - 1, options)?;
                 out_map.insert(mk, mv);
             }
             msg.set_by_tag(field.number, DynamicValue::Map(out_map));
@@ -845,14 +992,20 @@ fn json_to_msg(
             };
             let mut list = Vec::with_capacity(items.len());
             for item in items.iter() {
-                list.push(json_to_dyn(set, &field.field_type, item, depth - 1)?);
+                list.push(json_to_dyn(
+                    set,
+                    &field.field_type,
+                    item,
+                    depth - 1,
+                    options,
+                )?);
             }
             msg.set_by_tag(field.number, DynamicValue::List(list));
             continue;
         }
         msg.set_by_tag(
             field.number,
-            json_to_dyn(set, &field.field_type, v, depth - 1)?,
+            json_to_dyn(set, &field.field_type, v, depth - 1, options)?,
         );
     }
     Ok(msg)
@@ -863,6 +1016,7 @@ fn json_to_dyn(
     ft: &FieldType,
     val: &json::Value,
     depth: u32,
+    options: ParseOptions,
 ) -> Result<DynamicValue> {
     match ft {
         FieldType::Bool => match val.as_bool() {
@@ -917,7 +1071,9 @@ fn json_to_dyn(
                 ),
                 ));
             };
-            Ok(DynamicValue::Message(json_to_msg(set, sd, val, depth)?))
+            Ok(DynamicValue::Message(json_to_msg(
+                set, sd, val, depth, options,
+            )?))
         }
         FieldType::Unresolved(n) => Err(Error::schema(format!("unresolved type `{}`", n))),
     }

@@ -52,17 +52,26 @@ impl Timestamp {
 
     /// Formats this timestamp as an RFC 3339 UTC string (for example,
     /// `"2026-01-01T00:00:00Z"` or `"2026-01-01T00:00:00.123Z"`).
+    ///
+    /// If `self.nanos` is outside `0..1_000_000_000` (for example after direct
+    /// field mutation or unvalidated wire decoding), it is normalized into
+    /// whole seconds and a `0..1_000_000_000` fractional remainder so the
+    /// output is always valid RFC 3339.
     pub fn to_rfc3339(&self) -> String {
-        let days = self.seconds.div_euclid(86_400);
-        let secs_of_day = self.seconds.rem_euclid(86_400) as u32;
+        let nanos_i64 = self.nanos as i64;
+        let extra_secs = nanos_i64.div_euclid(NANOS_PER_SEC as i64);
+        let norm_nanos = nanos_i64.rem_euclid(NANOS_PER_SEC as i64) as u32;
+        let norm_secs = self.seconds.saturating_add(extra_secs);
+        let days = norm_secs.div_euclid(86_400);
+        let secs_of_day = norm_secs.rem_euclid(86_400) as u32;
         let (year, month, day) = civil_from_days(days);
         let hour = secs_of_day / 3600;
         let min = (secs_of_day % 3600) / 60;
         let sec = secs_of_day % 60;
-        if self.nanos == 0 {
+        if norm_nanos == 0 {
             format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, hour, min, sec)
         } else {
-            let mut frac = format!("{:09}", self.nanos);
+            let mut frac = format!("{:09}", norm_nanos);
             while frac.ends_with('0') {
                 frac.pop();
             }
@@ -170,20 +179,26 @@ impl Timestamp {
     }
 
     /// Converts this timestamp into a `chrono::DateTime<chrono::Utc>`.
+    ///
+    /// Returns `None` if `self.nanos` is outside `0..1_000_000_000` or if the
+    /// timestamp is outside `chrono`'s representable range.
     #[cfg(feature = "chrono")]
     pub fn to_datetime_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        if self.nanos < 0 {
+        if self.nanos < 0 || self.nanos >= NANOS_PER_SEC {
             return None;
         }
         chrono::DateTime::from_timestamp(self.seconds, self.nanos as u32)
     }
 
     /// Creates a `Timestamp` from a `chrono::DateTime<chrono::Utc>`.
+    ///
+    /// Leap-second nanoseconds (`>= 1_000_000_000`) are clamped to `999_999_999`
+    /// to preserve `Timestamp`'s `0..1_000_000_000` invariant.
     #[cfg(feature = "chrono")]
     pub fn from_datetime_utc(dt: chrono::DateTime<chrono::Utc>) -> Timestamp {
         Timestamp {
             seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
+            nanos: dt.timestamp_subsec_nanos().min((NANOS_PER_SEC - 1) as u32) as i32,
         }
     }
 }

@@ -188,6 +188,60 @@ mod tests {
             Timestamp::from_rfc3339("1970-01-01T00:00:00Z").unwrap(),
             Timestamp::from_unix_secs(0)
         );
+        // Out-of-range nanos (from direct field mutation or unvalidated wire data)
+        // are normalized rather than emitting malformed RFC 3339 output.
+        assert_eq!(
+            Timestamp {
+                seconds: 0,
+                nanos: -1,
+            }
+            .to_rfc3339(),
+            "1969-12-31T23:59:59.999999999Z"
+        );
+        assert_eq!(
+            Timestamp {
+                seconds: 0,
+                nanos: 1_500_000_000,
+            }
+            .to_rfc3339(),
+            "1970-01-01T00:00:01.5Z"
+        );
+        assert_eq!(
+            Timestamp {
+                seconds: 10,
+                nanos: 1_000_000_000,
+            }
+            .to_rfc3339(),
+            "1970-01-01T00:00:11Z"
+        );
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn timestamp_chrono_leap_second_clamping_and_bounds() {
+        let naive = chrono::NaiveDate::from_ymd_opt(2023, 11, 14)
+            .unwrap()
+            .and_hms_nano_opt(22, 13, 59, 1_500_000_000)
+            .unwrap();
+        let leap = chrono::DateTime::from_naive_utc_and_offset(naive, chrono::Utc);
+        let ts = Timestamp::from_datetime_utc(leap);
+        assert_eq!(ts, Timestamp::new(1_700_000_039, 999_999_999).unwrap());
+        assert!(
+            Timestamp {
+                seconds: 0,
+                nanos: -1,
+            }
+            .to_datetime_utc()
+            .is_none()
+        );
+        assert!(
+            Timestamp {
+                seconds: 0,
+                nanos: 1_000_000_000,
+            }
+            .to_datetime_utc()
+            .is_none()
+        );
     }
 
     #[cfg(feature = "schema")]
@@ -199,5 +253,156 @@ mod tests {
         assert_eq!(snake_to_pascal("user_display_name"), "UserDisplayName");
         assert_eq!(pascal_to_snake("HTTPServer"), "http_server");
         assert_eq!(pascal_to_snake("UserProfile"), "user_profile");
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn descriptor_proto_wire_validation_and_error_messages() {
+        use crate::schema::FileDescriptorSet;
+
+        // EnumDescriptorProto with wrong wire type on tag 1 (varint instead of length-delimited)
+        let mut bad_enum = Vec::new();
+        encode_key(1, WireType::Varint, &mut bad_enum);
+        encode_varint(1, &mut bad_enum);
+
+        let mut file_proto = Vec::new();
+        encode_key(5, WireType::LengthDelimited, &mut file_proto);
+        encode_varint(bad_enum.len() as u64, &mut file_proto);
+        file_proto.extend_from_slice(bad_enum.as_slice());
+
+        let mut fds = Vec::new();
+        encode_key(1, WireType::LengthDelimited, &mut fds);
+        encode_varint(file_proto.len() as u64, &mut fds);
+        fds.extend_from_slice(file_proto.as_slice());
+
+        let err = FileDescriptorSet::from_descriptor_set_bytes(fds.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WireTypeMismatch);
+
+        // Empty EnumDescriptorProto reports EnumDescriptorProto missing `name`
+        let mut empty_enum_file = Vec::new();
+        encode_key(5, WireType::LengthDelimited, &mut empty_enum_file);
+        encode_varint(0, &mut empty_enum_file);
+        let mut fds2 = Vec::new();
+        encode_key(1, WireType::LengthDelimited, &mut fds2);
+        encode_varint(empty_enum_file.len() as u64, &mut fds2);
+        fds2.extend_from_slice(empty_enum_file.as_slice());
+
+        let err2 = FileDescriptorSet::from_descriptor_set_bytes(fds2.as_slice()).unwrap_err();
+        assert_eq!(err2.kind(), ErrorKind::Schema);
+        assert!(err2.message().contains("EnumDescriptorProto"));
+
+        // Empty DescriptorProto reports DescriptorProto missing `name`
+        let mut empty_msg_file = Vec::new();
+        encode_key(4, WireType::LengthDelimited, &mut empty_msg_file);
+        encode_varint(0, &mut empty_msg_file);
+        let mut fds3 = Vec::new();
+        encode_key(1, WireType::LengthDelimited, &mut fds3);
+        encode_varint(empty_msg_file.len() as u64, &mut fds3);
+        fds3.extend_from_slice(empty_msg_file.as_slice());
+
+        let err3 = FileDescriptorSet::from_descriptor_set_bytes(fds3.as_slice()).unwrap_err();
+        assert_eq!(err3.kind(), ErrorKind::Schema);
+        assert!(err3.message().contains("DescriptorProto"));
+        assert!(!err3.message().contains("ServiceDescriptorProto"));
+    }
+
+    #[cfg(all(feature = "schema", feature = "json"))]
+    #[test]
+    fn proto_json_nested_any_and_strict_unknown_fields() {
+        use crate::{
+            dynamic::{DynamicMessage, DynamicValue},
+            proto_json::{
+                ParseOptions, from_json_str, from_json_str_with_options, to_json_string,
+                to_json_value,
+            },
+            schema::FileDescriptorSet,
+        };
+
+        let set = FileDescriptorSet::parse_proto(
+            "test.proto",
+            r#"
+            syntax = "proto3";
+            package test;
+            import "google/protobuf/any.proto";
+            import "google/protobuf/wrappers.proto";
+            message Item {
+                string name = 1;
+                Item child = 2;
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Nested Any inside Any uses `"value"` instead of colliding on `"@type"`
+        let mut item = DynamicMessage::new();
+        item.set_by_tag(1, DynamicValue::String("hello".to_string()));
+        let item_bytes = item.encode(&set, ".test.Item").unwrap();
+
+        let mut inner_any = DynamicMessage::new();
+        inner_any.set_by_tag(
+            1,
+            DynamicValue::String("type.googleapis.com/test.Item".to_string()),
+        );
+        inner_any.set_by_tag(2, DynamicValue::Bytes(item_bytes));
+        let inner_any_bytes = inner_any.encode(&set, ".google.protobuf.Any").unwrap();
+
+        let mut outer_any = DynamicMessage::new();
+        outer_any.set_by_tag(
+            1,
+            DynamicValue::String("type.googleapis.com/google.protobuf.Any".to_string()),
+        );
+        outer_any.set_by_tag(2, DynamicValue::Bytes(inner_any_bytes));
+
+        let jval = to_json_value(&set, ".google.protobuf.Any", &outer_any).unwrap();
+        let obj = jval.as_object().unwrap();
+        assert_eq!(
+            obj.get("@type").and_then(|v| v.as_str()),
+            Some("type.googleapis.com/google.protobuf.Any")
+        );
+        let nested_obj = obj.get("value").and_then(|v| v.as_object()).unwrap();
+        assert_eq!(
+            nested_obj.get("@type").and_then(|v| v.as_str()),
+            Some("type.googleapis.com/test.Item")
+        );
+        assert_eq!(nested_obj.get("name").and_then(|v| v.as_str()), Some("hello"));
+
+        let text = to_json_string(&set, ".google.protobuf.Any", &outer_any).unwrap();
+        let back = from_json_str(&set, ".google.protobuf.Any", text.as_str()).unwrap();
+        assert_eq!(back, outer_any);
+        let back_strict = from_json_str_with_options(
+            &set,
+            ".google.protobuf.Any",
+            text.as_str(),
+            ParseOptions::strict(),
+        )
+        .unwrap();
+        assert_eq!(back_strict, outer_any);
+
+        // Unknown fields: ignored by default, rejected under ParseOptions::strict()
+        let with_unknown = r#"{"name":"ok","extra":123}"#;
+        let parsed = from_json_str(&set, ".test.Item", with_unknown).unwrap();
+        assert_eq!(parsed.get_by_tag(1), Some(&DynamicValue::String("ok".to_string())));
+
+        let err =
+            from_json_str_with_options(&set, ".test.Item", with_unknown, ParseOptions::strict())
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        let nested_unknown = r#"{"name":"root","child":{"name":"c","bogus":true}}"#;
+        let err_nested =
+            from_json_str_with_options(&set, ".test.Item", nested_unknown, ParseOptions::strict())
+                .unwrap_err();
+        assert_eq!(err_nested.kind(), ErrorKind::InvalidData);
+
+        let any_wkt_unknown =
+            r#"{"@type":"type.googleapis.com/google.protobuf.StringValue","value":"a","extra":1}"#;
+        let err_any = from_json_str_with_options(
+            &set,
+            ".google.protobuf.Any",
+            any_wkt_unknown,
+            ParseOptions::strict(),
+        )
+        .unwrap_err();
+        assert_eq!(err_any.kind(), ErrorKind::InvalidData);
     }
 }

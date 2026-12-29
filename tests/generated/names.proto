@@ -1,0 +1,47 @@
+// The code for this file is names_v1.fr, made with `Config::open_enums(true)`.
+// tests/codegen_tests.fr compares and compiles it.
+syntax = "proto2";
+package names.v1;
+
+enum Color {
+  COLOR_RED = 0;
+  COLOR_GREEN = 1;
+}
+
+message Words {
+  optional int32 box = 1;
+  optional int32 macro = 2;
+  optional int32 try = 3;
+  optional int32 yield = 4;
+  optional int32 self = 5;
+}
+
+message Foo {
+  message Bar {
+    optional int32 a = 1;
+  }
+  enum Kind {
+    KIND_NONE = 0;
+    KIND_SOME = 1;
+    UNRECOGNIZED = 2;
+  }
+  oneof bar {
+    Bar one = 1;
+    Kind two = 2;
+  }
+  oneof kind {
+    string three = 3;
+  }
+}
+
+message Settings {
+  // The port to listen on.
+  optional int32 port = 1 [default = 8080];
+  optional string name = 2 [default = "a`b\n"];
+  optional uint64 max = 3 [default = 18446744073709551615];
+  required Color color = 4;
+  optional Color accent = 5;
+  repeated Color palette = 6;
+  repeated Color packed = 7 [packed = true];
+  map<int32, Color> by_id = 8;
+}

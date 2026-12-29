@@ -40,6 +40,10 @@ struct Args {
     #[arg(long = "serde")]
     serde: bool,
 
+    /// Keep enum numbers that the .proto does not name in an `Unrecognized(i32)` variant
+    #[arg(long = "open-enums")]
+    open_enums: bool,
+
     /// Input .proto files to compile
     files: Vec<String>,
 }
@@ -59,7 +63,8 @@ fn run(args: Args) {
     let mut cfg = protobuf::codegen::Config::new();
     cfg.out_dir(args.out_dir.as_str())
         .emit_rerun_if_changed(false)
-        .derive_serde(args.serde);
+        .derive_serde(args.serde)
+        .open_enums(args.open_enums);
     for dir in args.includes.iter() {
         cfg.include_dir(dir.as_str());
     }

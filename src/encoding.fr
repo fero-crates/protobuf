@@ -802,8 +802,9 @@ pub mod enum_field {
         total
     }
 
-    /// Decodes an enum field; unknown numeric values leave `value` at its
-    /// default (proto3 open-enum behavior).
+    /// Decodes an enum field. A number for which `E::from_i32` is `None` sets
+    /// `value` to the default and is lost; an enum with a `#[proto(unknown)]`
+    /// variant keeps it.
     pub fn merge<E: Enumeration + Default>(
         wire_type: WireType,
         value: &mut E,
@@ -820,7 +821,8 @@ pub mod enum_field {
         Ok(())
     }
 
-    /// Decodes an optional enum field.
+    /// Decodes an optional enum field. A number for which `E::from_i32` is
+    /// `None` leaves `value` as it is.
     pub fn merge_optional<E: Enumeration>(
         wire_type: WireType,
         value: &mut Option<E>,
@@ -835,7 +837,8 @@ pub mod enum_field {
         Ok(())
     }
 
-    /// Decodes packed or unpacked repeated enum values.
+    /// Decodes packed or unpacked repeated enum values. A number for which
+    /// `E::from_i32` is `None` becomes the default.
     pub fn merge_repeated<E: Enumeration + Default>(
         wire_type: WireType,
         values: &mut Vec<E>,

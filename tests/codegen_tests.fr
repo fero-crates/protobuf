@@ -1,0 +1,99 @@
+//! The generated code of `tests/generated/names.proto` is part of this test
+//! program, so names that do not compile are found here.
+#![cfg(feature = "codegen")]
+
+#[path = "generated/names_v1.fr"]
+mod names_v1;
+
+use names_v1::{Color, Foo, Settings, Words, foo};
+use protobuf::{Enumeration, Message, codegen::Config, schema::FileDescriptorSet};
+
+// Without blanks and line ends: `fero fmt` may lay the file out in another way.
+fn squeeze(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<&str>>()
+        .join("")
+        .replace(",", "")
+}
+
+#[test]
+fn generated_file_is_up_to_date() {
+    let dir = "tests/generated";
+    let proto = std::fs::read_to_string(format!("{}/names.proto", dir)).unwrap();
+    let have = std::fs::read_to_string(format!("{}/names_v1.fr", dir)).unwrap();
+    let set = FileDescriptorSet::parse_proto("names.proto", proto.as_str()).unwrap();
+    let files = Config::new()
+        .open_enums(true)
+        .generate_to_string(&set)
+        .unwrap();
+    assert_eq!(squeeze(files["names_v1.fr"].as_str()), squeeze(have.as_str()));
+}
+
+#[test]
+fn reserved_words_and_shared_names_compile() {
+    let w = Words {
+        box_: Some(1),
+        macro_: Some(2),
+        try_: Some(3),
+        yield_: Some(4),
+        self_: None,
+    };
+    assert_eq!(Words::decode(w.encode_to_vec().as_slice()).unwrap(), w);
+
+    // The nested types keep their names, the `oneof` enums get other ones.
+    let f = Foo {
+        bar: Some(foo::BarOneof::One(foo::Bar { a: Some(5) })),
+        kind: Some(foo::KindOneof::Three("x".to_string())),
+    };
+    assert_eq!(Foo::decode(f.encode_to_vec().as_slice()).unwrap(), f);
+    assert_eq!(foo::Kind::from_i32(1), Some(foo::Kind::Some));
+}
+
+#[test]
+fn open_enums_keep_unknown_numbers() {
+    // color = 7, accent = 8, palette = 1 and 9, packed = [1, 10], by_id = {3: 11}
+    let bytes: &[u8] = &[
+        0x20, 7, 0x28, 8, 0x30, 1, 0x30, 9, 0x3a, 2, 1, 10, 0x42, 4, 0x08, 3, 0x10, 11,
+    ];
+    let s = Settings::decode(bytes).unwrap();
+    assert_eq!(s.color, Color::Unrecognized(7));
+    assert_eq!(s.accent, Some(Color::Unrecognized(8)));
+    assert_eq!(s.palette, vec![Color::Green, Color::Unrecognized(9)]);
+    assert_eq!(s.packed, vec![Color::Green, Color::Unrecognized(10)]);
+    assert_eq!(s.by_id.get(&3), Some(&Color::Unrecognized(11)));
+    assert_eq!(s.encode_to_vec(), bytes);
+    assert_eq!(Color::Unrecognized(7).as_str_name(), "");
+    assert_eq!(Color::from_str_name(""), None);
+}
+
+#[test]
+fn closed_enums_stay_as_they_were() {
+    let src = r#"syntax = "proto3"; package p; enum E { E_A = 0; E_B = 5; }"#;
+    let set = FileDescriptorSet::parse_proto("e.proto", src).unwrap();
+    let files = Config::new().generate_to_string(&set).unwrap();
+    let code = files["p.fr"].as_str();
+    assert!(code.contains("B = 5,"));
+    assert!(!code.contains("Unrecognized"));
+}
+
+#[test]
+fn defaults_are_named_in_the_docs() {
+    let src = r#"syntax = "proto2"; package p;
+        message M { optional int32 port = 1 [default = 8080]; }"#;
+    let set = FileDescriptorSet::parse_proto("m.proto", src).unwrap();
+    let files = Config::new().generate_to_string(&set).unwrap();
+    assert!(files["p.fr"].contains("Default in the `.proto` file: `8080`."));
+}
+
+#[test]
+fn types_without_a_fero_type_are_an_error() {
+    let src = r#"syntax = "proto3"; package p;
+        import "google/protobuf/descriptor.proto";
+        message M { google.protobuf.FieldDescriptorProto f = 1; }"#;
+    let set = FileDescriptorSet::parse_proto("m.proto", src).unwrap();
+    let err = Config::new()
+        .generate_to_string(&set)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(".google.protobuf.FieldDescriptorProto"), "{}", err);
+}

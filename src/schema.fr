@@ -4,6 +4,9 @@
 //! Parses `.proto` source files directly without `protoc`, and can also decode
 //! binary `google.protobuf.FileDescriptorSet` blobs emitted by `protoc
 //! --descriptor_set_out` or `buf build -o`.
+//!
+//! Proto2 groups and files with an `edition` are not supported and give an
+//! error. `extend` blocks and custom options are read over.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,6 +18,7 @@ use std::{
 };
 
 use crate::{
+    descriptor_proto::DESCRIPTOR_PROTO,
     error::{Error, Result},
     wire::{DecodeContext, WireType, decode_key, decode_len_delimited, decode_varint, skip_field},
 };
@@ -857,6 +861,7 @@ fn builtin_wkt_file(name: &str) -> Option<FileDescriptor> {
             }
             message ListValue { repeated Value values = 1; }"#
         }
+        "google/protobuf/descriptor.proto" => DESCRIPTOR_PROTO,
         _ => return None,
     };
     parse_proto_file(name, src).ok()
@@ -868,7 +873,8 @@ fn builtin_wkt_file(name: &str) -> Option<FileDescriptor> {
 enum TokKind {
     Ident(String),
     Str(String),
-    Int(i64),
+    // Wide enough for the defaults of `int64` and `uint64` fields.
+    Int(i128),
     Float(String),
     Sym(char),
     Eof,
@@ -1035,14 +1041,21 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                             s.push('?');
                             i += 1;
                         }
-                        b'x' | b'X' if i + 2 < bytes.len() => {
-                            if let Ok(v) = u8::from_str_radix(&src[i + 1..i + 3], 16) {
-                                s.push(v as char);
-                                i += 3;
-                            } else {
-                                s.push(bytes[i] as char);
+                        b'x' | b'X' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() => {
+                            i += 1;
+                            let mut val = 0u32;
+                            for _ in 0..2 {
+                                let digit = match bytes.get(i) {
+                                    Some(&d) => (d as char).to_digit(16),
+                                    None => None,
+                                };
+                                let Some(digit) = digit else {
+                                    break;
+                                };
+                                val = val * 16 + digit;
                                 i += 1;
                             }
+                            s.push(val as u8 as char);
                         }
                         b'0'..=b'7' => {
                             let mut val = (bytes[i] - b'0') as u32;
@@ -1059,10 +1072,9 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                                 s.push(ch);
                             }
                         }
-                        other => {
-                            s.push(other as char);
-                            i += 1;
-                        }
+                        // The backslash is dropped; the character after it
+                        // may be longer than one byte, so the next round reads it.
+                        _ => {}
                     }
                 } else {
                     let ch_start = i;
@@ -1097,10 +1109,14 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
             continue;
         }
 
-        // Number (decimal, hex, optional leading '-')
-        if (b >= b'0' && b <= b'9')
-            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] >= b'0' && bytes[i + 1] <= b'9')
-        {
+        // Number (decimal, hex, optional leading '-', `.5`)
+        let digits_at = if b == b'-' { i + 1 } else { i };
+        let digits_at = if digits_at < bytes.len() && bytes[digits_at] == b'.' {
+            digits_at + 1
+        } else {
+            digits_at
+        };
+        if digits_at < bytes.len() && bytes[digits_at].is_ascii_digit() {
             let start = i;
             if b == b'-' {
                 i += 1;
@@ -1121,7 +1137,7 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                 let raw = &src[start..i];
                 let neg = raw.starts_with('-');
                 let hex_part = if neg { &raw[3..] } else { &raw[2..] };
-                let parsed = match i64::from_str_radix(hex_part, 16) {
+                let parsed = match i128::from_str_radix(hex_part, 16) {
                     Ok(v) => {
                         if neg {
                             -v
@@ -1178,14 +1194,14 @@ fn tokenize_proto(src: &str) -> Result<Vec<Token>> {
                 let neg = raw.starts_with('-');
                 let digits = if neg { &raw[1..] } else { raw };
                 let parsed = if digits.len() > 1 && digits.starts_with('0') {
-                    let Ok(v) = i64::from_str_radix(&digits[1..], 8) else {
+                    let Ok(v) = i128::from_str_radix(&digits[1..], 8) else {
                         return Err(Error::schema(
                             format!("invalid octal integer `{}` at line {}", raw, line),
                         ));
                     };
                     if neg { -v } else { v }
                 } else {
-                    let Ok(v) = raw.parse::<i64>() else {
+                    let Ok(v) = raw.parse::<i128>() else {
                         return Err(Error::schema(
                             format!("invalid integer `{}` at line {}", raw, line),
                         ));
@@ -1311,7 +1327,10 @@ impl ProtoParser {
     fn expect_int(&mut self) -> Result<i64> {
         let tok = self.bump();
         match tok.kind {
-            TokKind::Int(n) => Ok(n),
+            TokKind::Int(n) if n >= i64::MIN as i128 && n <= i64::MAX as i128 => Ok(n as i64),
+            TokKind::Int(n) => Err(Error::schema(
+                format!("{}:{}: integer {} is too large", self.file_name, tok.line, n),
+            )),
             _ => Err(Error::schema(
                 format!(
                 "{}:{}: expected integer literal",
@@ -1418,7 +1437,15 @@ impl ProtoParser {
             TokKind::Str(s) => Ok(s),
             TokKind::Int(n) => Ok(n.to_string()),
             TokKind::Float(s) => Ok(s),
-            TokKind::Sym('-') => {
+            // One sign, before `inf` or `nan` or a number after a blank.
+            TokKind::Sym('-')
+                if match &self.peek().kind {
+                    TokKind::Ident(_) => true,
+                    TokKind::Int(n) => *n >= 0,
+                    TokKind::Float(s) => !s.starts_with('-'),
+                    _ => false,
+                } =>
+            {
                 let next = self.parse_option_value_text()?;
                 Ok(format!("-{}", next))
             }
@@ -1498,6 +1525,18 @@ impl ProtoParser {
         })
     }
 
+    // The `;` after a field. A proto2 group has a body there.
+    fn expect_field_end(&mut self, name: &str, ty: &FieldType) -> Result<()> {
+        if self.peek().kind == TokKind::Sym('{')
+            && *ty == FieldType::Unresolved("group".to_string())
+        {
+            return Err(
+                self.err(format!("field `{}` is a proto2 group; groups are not supported", name))
+            );
+        }
+        self.expect_sym(';')
+    }
+
     fn peek_at(&self, offset: usize) -> &Token {
         let idx = self.pos + offset;
         if idx < self.tokens.len() {
@@ -1522,7 +1561,7 @@ impl ProtoParser {
     fn expect_signed_int(&mut self) -> Result<i64> {
         if self.eat_sym('-') {
             let n = self.expect_int()?;
-            Ok(-n)
+            Ok(n.saturating_neg())
         } else {
             self.expect_int()
         }
@@ -1701,7 +1740,7 @@ impl ProtoParser {
                         let mut jn = None;
                         let mut dv = None;
                         self.parse_field_options(&mut packed, &mut jn, &mut dv)?;
-                        self.expect_sym(';')?;
+                        self.expect_field_end(fname.as_str(), &ftype)?;
                         let json_name = match jn {
                             Some(s) => s,
                             None => snake_to_camel(fname.as_str()),
@@ -1824,7 +1863,7 @@ impl ProtoParser {
                     let mut jn = None;
                     let mut dv = None;
                     self.parse_field_options(&mut packed, &mut jn, &mut dv)?;
-                    self.expect_sym(';')?;
+                    self.expect_field_end(fname.as_str(), &ftype)?;
                     let json_name = match jn {
                         Some(s) => s,
                         None => snake_to_camel(fname.as_str()),
@@ -2015,6 +2054,17 @@ impl ProtoParser {
     }
 }
 
+// In an edition, features decide presence, packing and enum rules, so reading
+// the file as proto2 or proto3 would give wrong messages.
+fn editions_error(file_name: &str, edition: &str) -> Error {
+    Error::schema(
+        format!(
+            "{}: edition {:?} is not supported, only syntax \"proto2\" and \"proto3\"",
+            file_name, edition
+        ),
+    )
+}
+
 fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
     let tokens = tokenize_proto(src)?;
     let mut p = ProtoParser {
@@ -2056,9 +2106,8 @@ fn parse_proto_file(file_name: &str, src: &str) -> Result<FileDescriptor> {
             Some("edition") => {
                 p.bump();
                 p.expect_sym('=')?;
-                let _ = p.expect_str()?;
-                p.expect_sym(';')?;
-                syntax = Syntax::Proto3;
+                let edition = p.expect_str()?;
+                return Err(editions_error(file_name, edition.as_str()));
             }
             Some("package") => {
                 p.bump();
@@ -2141,6 +2190,8 @@ fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<Fi
     let mut name = String::new();
     let mut package = String::new();
     let mut syntax = Syntax::Proto2;
+    let mut editions = false;
+    let mut edition = String::new();
     let mut dependencies = Vec::new();
     let mut raw_messages: Vec<Vec<u8>> = Vec::new();
     let mut raw_enums: Vec<Vec<u8>> = Vec::new();
@@ -2179,9 +2230,21 @@ fn decode_file_descriptor_proto(mut buf: &[u8], ctx: DecodeContext) -> Result<Fi
                 if s == "proto3" {
                     syntax = Syntax::Proto3;
                 }
+                editions = s == "editions";
+            }
+            14 => {
+                expect_wt(WireType::Varint, wt)?;
+                // 1000 is EDITION_2023; lower numbers stand for proto2 and proto3.
+                let number = decode_varint(&mut buf)?;
+                if number >= 1000 && number < 1100 {
+                    edition = (number + 1023).to_string();
+                }
             }
             _ => skip_field(wt, tag, &mut buf, ctx)?,
         }
+    }
+    if editions {
+        return Err(editions_error(name.as_str(), edition.as_str()));
     }
 
     let prefix = if package.is_empty() {
@@ -2543,6 +2606,11 @@ fn decode_field_descriptor_proto(
         }
     }
 
+    if type_code == 10 {
+        return Err(Error::schema(
+            format!("field `{}` is a proto2 group; groups are not supported", name),
+        ));
+    }
     let field_type = match type_code {
         1 => FieldType::Double,
         2 => FieldType::Float,

@@ -14,10 +14,7 @@ use base64::prelude::*;
 use crate::{
     dynamic::{DynamicMessage, DynamicValue, MapKey, map_entry_descriptor},
     error::{Error, Result},
-    schema::{
-        FieldLabel, FieldType, FileDescriptorSet, MessageDescriptor, Syntax, pascal_to_snake,
-        snake_to_camel,
-    },
+    schema::{FieldLabel, FieldType, FileDescriptorSet, MessageDescriptor, Syntax, snake_to_camel},
     wire::DEFAULT_RECURSION_LIMIT,
     wkt::{Duration, Timestamp},
 };
@@ -232,6 +229,49 @@ fn is_default_dyn_for_json(val: &DynamicValue) -> bool {
     }
 }
 
+// The `f64` that is written with the digits an `f32` needs: 0.1, not
+// 0.10000000149011612.
+fn shortest_f64(v: f32) -> f64 {
+    v.to_string().parse::<f64>().unwrap_or(v as f64)
+}
+
+// ProtoJSON has only the years 1 to 9999.
+fn check_timestamp_range(seconds: i64) -> Result<()> {
+    if seconds < -62_135_596_800 || seconds > 253_402_300_799 {
+        return Err(Error::invalid_data(
+            format!("timestamp of {} seconds is outside the years 1 to 9999", seconds),
+        ));
+    }
+    Ok(())
+}
+
+// About 10 000 years in each direction.
+fn check_duration_range(seconds: i64, nanos: i32) -> Result<()> {
+    let max = 315_576_000_000i64;
+    if seconds < -max
+        || seconds > max
+        || (seconds == max && nanos > 0)
+        || (seconds == -max && nanos < 0)
+    {
+        return Err(Error::invalid_data(
+            format!("duration of {} seconds is outside +-315576000000 seconds", seconds),
+        ));
+    }
+    Ok(())
+}
+
+// Reads `fooBAR` as `foo_b_a_r`: the reverse of `snake_to_camel`.
+fn mask_path_to_snake(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 4);
+    for ch in path.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
 fn float_to_json(v: f64) -> json::Value {
     if v.is_nan() {
         json::Value::String("NaN".to_string())
@@ -265,6 +305,7 @@ fn msg_to_json(
                 Some(DynamicValue::I32(v)) => *v,
                 _ => 0,
             };
+            check_timestamp_range(secs)?;
             let ts = Timestamp::new(secs, nanos)?;
             return Ok(json::Value::String(ts.to_rfc3339()));
         }
@@ -277,6 +318,7 @@ fn msg_to_json(
                 Some(DynamicValue::I32(v)) => *v,
                 _ => 0,
             };
+            check_duration_range(secs, nanos)?;
             let dur = Duration::new(secs, nanos)?;
             return Ok(json::Value::String(dur.to_proto_json_string()));
         }
@@ -285,8 +327,20 @@ fn msg_to_json(
             if let Some(DynamicValue::List(items)) = msg.fields.get(&1) {
                 for item in items.iter() {
                     if let DynamicValue::String(p) = item {
-                        let segs: Vec<String> = p.split('.').map(snake_to_camel).collect();
-                        camel_paths.push(segs.join("."));
+                        let camel = p
+                            .split('.')
+                            .map(snake_to_camel)
+                            .collect::<Vec<String>>()
+                            .join(".");
+                        if mask_path_to_snake(camel.as_str()).as_str() != p.as_str() {
+                            return Err(Error::invalid_data(
+                                format!(
+                                    "field mask path {:?} cannot be written in camel case and read back",
+                                    p
+                                ),
+                            ));
+                        }
+                        camel_paths.push(camel);
                     }
                 }
             }
@@ -400,7 +454,7 @@ fn msg_to_json(
         }
         ".google.protobuf.FloatValue" => {
             let v = match msg.fields.get(&1) {
-                Some(DynamicValue::F32(x)) => *x as f64,
+                Some(DynamicValue::F32(x)) => shortest_f64(*x),
                 _ => 0.0,
             };
             return Ok(float_to_json(v));
@@ -564,7 +618,7 @@ fn dyn_to_json(
         // 64-bit integers encoded as strings per Proto3 JSON spec
         (_, DynamicValue::I64(n)) => Ok(json::Value::String(n.to_string())),
         (_, DynamicValue::U64(n)) => Ok(json::Value::String(n.to_string())),
-        (_, DynamicValue::F32(x)) => Ok(float_to_json(*x as f64)),
+        (_, DynamicValue::F32(x)) => Ok(float_to_json(shortest_f64(*x))),
         (_, DynamicValue::F64(x)) => Ok(float_to_json(*x)),
         (_, DynamicValue::String(s)) => Ok(json::Value::String(s.clone())),
         (_, DynamicValue::Bytes(b)) => {
@@ -621,6 +675,7 @@ fn json_to_msg(
                 ));
             };
             let ts = Timestamp::from_rfc3339(s)?;
+            check_timestamp_range(ts.seconds)?;
             let mut msg = DynamicMessage::new();
             msg.set_by_tag(1, DynamicValue::I64(ts.seconds));
             msg.set_by_tag(2, DynamicValue::I32(ts.nanos));
@@ -633,6 +688,7 @@ fn json_to_msg(
                 ));
             };
             let dur = Duration::from_proto_json_string(s)?;
+            check_duration_range(dur.seconds, dur.nanos)?;
             let mut msg = DynamicMessage::new();
             msg.set_by_tag(1, DynamicValue::I64(dur.seconds));
             msg.set_by_tag(2, DynamicValue::I32(dur.nanos));
@@ -648,8 +704,12 @@ fn json_to_msg(
             if !s.is_empty() {
                 let mut paths = Vec::new();
                 for part in s.split(',') {
-                    let segs: Vec<String> = part.split('.').map(pascal_to_snake).collect();
-                    paths.push(DynamicValue::String(segs.join(".")));
+                    if part.is_empty() || part.contains('_') {
+                        return Err(Error::invalid_data(
+                            format!("invalid field mask path {:?}", part),
+                        ));
+                    }
+                    paths.push(DynamicValue::String(mask_path_to_snake(part)));
                 }
                 msg.set_by_tag(1, DynamicValue::List(paths));
             }
@@ -1199,6 +1259,11 @@ fn json_to_f32(val: &json::Value) -> Result<f32> {
 
 fn json_to_f64(val: &json::Value) -> Result<f64> {
     if let Some(x) = val.as_f64() {
+        if !x.is_finite() {
+            return Err(Error::invalid_data(
+                "floating point number out of f64 range".to_string(),
+            ));
+        }
         return Ok(x);
     }
     if let Some(s) = val.as_str() {
@@ -1206,9 +1271,11 @@ fn json_to_f64(val: &json::Value) -> Result<f64> {
             "NaN" => Ok(f64::NAN),
             "Infinity" => Ok(f64::INFINITY),
             "-Infinity" => Ok(f64::NEG_INFINITY),
-            _ => s
-                .parse::<f64>()
-                .map_err(|_| Error::invalid_data(format!("invalid float string {:?}", s))),
+            // `parse` also takes "inf", "nan" and "1e999".
+            _ => match s.parse::<f64>() {
+                Ok(x) if x.is_finite() => Ok(x),
+                _ => Err(Error::invalid_data(format!("invalid float string {:?}", s))),
+            },
         };
     }
     Err(Error::invalid_data("expected JSON number".to_string()))

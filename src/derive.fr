@@ -111,12 +111,14 @@ impl FromAttrs for FieldProtoAttrs {
 
 struct EnumVariantAttrs {
     name: Option<String>,
+    unknown: bool,
 }
 
 impl FromAttrs for EnumVariantAttrs {
     fn from_attrs(a: &mut AttrArgs) -> Result<EnumVariantAttrs, Error> {
         Ok(EnumVariantAttrs {
             name: a.get::<Option<String>>("name")?,
+            unknown: a.get::<bool>("unknown")?,
         })
     }
 }
@@ -794,7 +796,11 @@ fn parse_discriminant_literal(raw: &str) -> Option<i64> {
     Some(if neg { -mag } else { mag })
 }
 
-/// Derives [`Enumeration`](crate::Enumeration) for a unit-variant enum.
+/// Derives [`Enumeration`](crate::Enumeration) for an enum of unit variants.
+///
+/// One variant with a single `i32` field may be marked `#[proto(unknown)]`. It
+/// holds the numbers that no other variant has, so they are kept when a message
+/// is read and written again.
 #[derive_macro(Enumeration, attrs = [proto])]
 pub fn derive_enumeration(t: &TypeInfo) -> Result<Code, Error> {
     if !t.is_enum() {
@@ -812,11 +818,38 @@ pub fn derive_enumeration(t: &TypeInfo) -> Result<Code, Error> {
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut next_val: i64 = 0;
 
+    let mut from_rest = quote! { _ => ::std::option::Option::None, };
+    let mut has_unknown = false;
+
     for v in t.variants().iter() {
+        let va: EnumVariantAttrs = v.parse_attrs("proto")?;
+        if va.unknown {
+            if v.kind() != Kind::Tuple || v.fields().len() != 1 {
+                return Err(Error::at(
+                    v,
+                    "the `#[proto(unknown)]` variant must have one `i32` field, as in `Unknown(i32)`",
+                ));
+            }
+            if has_unknown {
+                return Err(Error::at(v, "more than one `#[proto(unknown)]` variant"));
+            }
+            if va.name.is_some() {
+                return Err(Error::at(
+                    v,
+                    "the `#[proto(unknown)]` variant has no wire name",
+                ));
+            }
+            has_unknown = true;
+            let vpath = v.path();
+            to_arms.push(quote! { #vpath(__number) => __number, });
+            name_arms.push(quote! { #vpath(_) => "", });
+            from_rest = quote! { _ => ::std::option::Option::Some(#vpath(__value)), };
+            continue;
+        }
         if v.kind() != Kind::Unit {
             return Err(Error::at(
                 v,
-                "#[derive(Enumeration)] only supports unit variants",
+                "#[derive(Enumeration)] only supports unit variants and one `#[proto(unknown)]` variant",
             ));
         }
         let disc = v.discriminant().trim();
@@ -854,7 +887,6 @@ pub fn derive_enumeration(t: &TypeInfo) -> Result<Code, Error> {
             ));
         }
 
-        let va: EnumVariantAttrs = v.parse_attrs("proto")?;
         let proto_name = match va.name {
             Some(s) => s,
             None => v.name().to_string(),
@@ -884,7 +916,7 @@ pub fn derive_enumeration(t: &TypeInfo) -> Result<Code, Error> {
         fn from_i32(__value: i32) -> ::std::option::Option<Self> {
             match __value {
                 #from_arms
-                _ => ::std::option::Option::None,
+                #from_rest
             }
         }
 

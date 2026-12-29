@@ -135,10 +135,12 @@ pub trait Enumeration: Copy + Sized {
     /// Converts the variant to its `i32` wire number.
     fn to_i32(self) -> i32;
 
-    /// Converts an `i32` wire number into a known variant, or `None` if unknown.
+    /// Converts an `i32` wire number into a variant, or `None` if it is unknown
+    /// and the enum has no variant for unknown numbers (`#[proto(unknown)]`).
     fn from_i32(value: i32) -> Option<Self>;
 
-    /// Returns the Protobuf enum value name (for example, `"STATUS_OK"`).
+    /// Returns the Protobuf enum value name (for example, `"STATUS_OK"`), or
+    /// `""` for an unknown number.
     fn as_str_name(self) -> &'static str;
 
     /// Parses a variant from its Protobuf enum value name.

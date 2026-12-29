@@ -56,7 +56,9 @@ impl Timestamp {
     /// If `self.nanos` is outside `0..1_000_000_000` (for example after direct
     /// field mutation or unvalidated wire decoding), it is normalized into
     /// whole seconds and a `0..1_000_000_000` fractional remainder so the
-    /// output is always valid RFC 3339.
+    /// output is always valid RFC 3339 for the years 0 to 9999. RFC 3339 has no
+    /// other years: they are written with a sign or more digits, and
+    /// [`from_rfc3339`](Timestamp::from_rfc3339) does not read them.
     pub fn to_rfc3339(&self) -> String {
         let nanos_i64 = self.nanos as i64;
         let extra_secs = nanos_i64.div_euclid(NANOS_PER_SEC as i64);
@@ -175,6 +177,12 @@ impl Timestamp {
         }
         let days = days_from_civil(year, month, day);
         let seconds = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+        // The offset can move the time out of the years 1 to 9999.
+        if seconds < -62_135_596_800 || seconds > 253_402_300_799 {
+            return Err(Error::invalid_data(
+                format!("out-of-range RFC 3339 timestamp: {:?}", s),
+            ));
+        }
         Timestamp::new(seconds, nanos)
     }
 

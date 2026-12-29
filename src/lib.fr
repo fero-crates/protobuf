@@ -53,6 +53,41 @@
 //! with `#[path = "$OUT_DIR/<package>.fr"] mod ...;` (see [`codegen`] for a
 //! full `build.fr` example).
 //!
+//! # Enum Values This Program Does Not Know
+//!
+//! A message may come from a program with a newer `.proto`, with enum values
+//! that this one lacks. A plain [`Enumeration`] cannot hold such a number: a
+//! singular field and the elements of a repeated field become the default
+//! variant, an optional field stays `None`, and the number is lost when the
+//! message is written again. Give the enum a variant for them to keep it:
+//!
+//! ```
+//! use protobuf::prelude::*;
+//!
+//! #[derive(Enumeration, Clone, Copy, Debug, Default, PartialEq, Eq)]
+//! enum Role {
+//!     #[default]
+//!     Guest,
+//!     Admin,
+//!     #[proto(unknown)]
+//!     Unrecognized(i32),
+//! }
+//!
+//! assert_eq!(Role::from_i32(1), Some(Role::Admin));
+//! assert_eq!(Role::from_i32(7), Some(Role::Unrecognized(7)));
+//! assert_eq!(Role::Unrecognized(7).to_i32(), 7);
+//! ```
+//!
+//! The code generator writes such enums with `Config::open_enums(true)` (see
+//! [`codegen`]) or `protobuf-gen --open-enums`.
+//!
+//! # Limits
+//!
+//! Proto2 groups and editions are not supported: a `.proto` file or a
+//! descriptor set with them gives an error. Proto2 `[default = ...]` values are
+//! not applied: a missing optional field is `None`, and the generated doc
+//! comment of the field names the default.
+//!
 //! # Feature Flags
 //!
 //! - `schema` *(default)*: Enables the pure-Fero `.proto` parser, [`schema::FileDescriptorSet`]
@@ -67,6 +102,8 @@
 pub mod codegen;
 #[doc(hidden)]
 pub mod derive;
+#[cfg(feature = "schema")]
+mod descriptor_proto;
 #[cfg(feature = "schema")]
 pub mod dynamic;
 pub mod encoding;

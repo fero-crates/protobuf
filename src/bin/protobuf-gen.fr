@@ -20,7 +20,7 @@ use cli::Parser;
 #[derive(Parser, Debug)]
 #[command(
     name = "protobuf-gen",
-    version = "0.2.0",
+    version = "0.2.2",
     about = "Pure-Fero Protocol Buffers .proto to .fr code generator"
 )]
 struct Args {

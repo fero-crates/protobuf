@@ -462,13 +462,13 @@ fn doc_with_default(f: &FieldDescriptor, fallback: String) -> String {
     format!(
         "{}\n\nDefault in the `.proto` file: `{}`. It is not applied when the field is missing.",
         doc,
-        text.replace("`", "'")
+        text.replace('`', "'")
     )
 }
 
 fn output_module_stem(f: &FileDescriptor) -> String {
     if !f.package.is_empty() {
-        sanitize_ident(f.package.replace(".", "_").as_str())
+        sanitize_ident(f.package.replace('.', "_").as_str())
     } else {
         let stem = Path::new(f.name.as_str())
             .file_stem()
@@ -506,7 +506,7 @@ fn emit_doc(out: &mut String, doc: &str, fallback: &str, depth: usize) {
 }
 
 fn sanitize_ident(name: &str) -> String {
-    let clean = name.replace("-", "_");
+    let clean = name.replace('-', "_");
     if clean.is_empty() {
         return "_unnamed".to_string();
     }

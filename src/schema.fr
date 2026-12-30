@@ -793,7 +793,7 @@ fn resolve_message_types(
 }
 
 fn normalize_proto_path(p: &str) -> String {
-    p.replace("\\", "/")
+    p.replace('\\', "/")
 }
 
 fn resolve_import_path(include_dirs: &[&str], rel: &str) -> Result<String> {

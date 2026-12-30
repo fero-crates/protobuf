@@ -37,10 +37,10 @@ impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
         if deserializer.is_human_readable() {
             let s = String::deserialize(deserializer)?;
-            Timestamp::from_rfc3339(s.as_str()).map_err(|e| <D::Error as DeError>::custom(e))
+            Timestamp::from_rfc3339(s.as_str()).map_err(<D::Error as DeError>::custom)
         } else {
             let (seconds, nanos) = <(i64, i32)>::deserialize(deserializer)?;
-            Timestamp::new(seconds, nanos).map_err(|e| <D::Error as DeError>::custom(e))
+            Timestamp::new(seconds, nanos).map_err(<D::Error as DeError>::custom)
         }
     }
 }
@@ -59,11 +59,10 @@ impl<'de> Deserialize<'de> for Duration {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
         if deserializer.is_human_readable() {
             let s = String::deserialize(deserializer)?;
-            Duration::from_proto_json_string(s.as_str())
-                .map_err(|e| <D::Error as DeError>::custom(e))
+            Duration::from_proto_json_string(s.as_str()).map_err(<D::Error as DeError>::custom)
         } else {
             let (seconds, nanos) = <(i64, i32)>::deserialize(deserializer)?;
-            Duration::new(seconds, nanos).map_err(|e| <D::Error as DeError>::custom(e))
+            Duration::new(seconds, nanos).map_err(<D::Error as DeError>::custom)
         }
     }
 }

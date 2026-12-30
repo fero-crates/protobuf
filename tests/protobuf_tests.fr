@@ -1155,16 +1155,16 @@ fn service_descriptor_and_service_generator_hook() {
 
     impl ServiceGenerator for DummySvcGen {
         fn generate(&self, service: &ServiceDescriptor, ctx: &ServiceContext, out: &mut String) {
-            out.push_str(format!("// SVC {}\n", service.full_name).as_str());
+            let _ = std::fmt::write(out, format_args!("// SVC {}\n", service.full_name));
             for m in service.methods.iter() {
                 let in_ty = ctx.fero_type_path(m.input_type.as_str(), 1);
                 let out_ty = ctx.fero_type_path(m.output_type.as_str(), 1);
-                out.push_str(
-                    format!(
+                let _ = std::fmt::write(
+                    out,
+                    format_args!(
                         "// RPC {}({},{}) -> ({},{})\n",
                         m.name, m.client_streaming, in_ty, m.server_streaming, out_ty
-                    )
-                        .as_str(),
+                    ),
                 );
             }
         }

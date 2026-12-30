@@ -1,6 +1,6 @@
 [package]
 name = "protobuf"
-version = "0.2.2"
+version = "0.2.3"
 description = "Pure-Fero Protocol Buffers: wire codec, derive macros, Well-Known Types, .proto parser, DynamicMessage, codegen, and ProtoJSON"
 license = "MIT"
 repository = "https://github.com/fero-crates/protobuf"

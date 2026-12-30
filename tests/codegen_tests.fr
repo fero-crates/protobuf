@@ -13,7 +13,7 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<&str>>()
         .join("")
-        .replace(",", "")
+        .replace(',', "")
 }
 
 #[test]
